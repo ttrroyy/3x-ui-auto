@@ -10,7 +10,7 @@ umask 077
 
 BACKUP_STORE="/var/backups/x-ui"
 REPO_RAW=https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main
-PACKAGES="ca-certificates curl wget jq bash sudo openssl nginx-full certbot python3-certbot-nginx sqlite3 nftables libmnl0 python3 python3-systemd cron iproute2 fail2ban logrotate tar psmisc"
+PACKAGES="ca-certificates curl wget jq bash sudo openssl nginx-full certbot python3-certbot-nginx sqlite3 ufw nftables libmnl0 python3 python3-systemd cron iproute2 procps fail2ban logrotate tar psmisc"
 
 BACKUP_PATHS=(
     /etc/nginx /etc/x-ui /etc/default/x-ui /etc/fail2ban /etc/cron.d
@@ -28,7 +28,7 @@ SYSTEMD_UNITS=(
     x-ui.service xa-clash-sub.service AdGuardHome.service
     xa-apply-qdisc.service xa-qdisc-sync.service xa-qdisc-sync.path
     xa-log-policy.service xa-log-policy.timer xa-geo-update.service xa-geo-update.timer
-    3x-ui-auto-firewall.service 3x-ui-guard.service 3x-ui-guard-dpi.service 3x-ui-guard-tick.service 3x-ui-guard-tick.timer
+    3x-ui-auto-firewall.service 3x-ui-auto-relay-nft.service 3x-ui-guard.service 3x-ui-guard-dpi.service 3x-ui-guard-tick.service 3x-ui-guard-tick.timer
 )
 # Services whose enabled/active state is recorded and replayed, in start order.
 SERVICES=(3x-ui-auto-firewall x-ui nginx xa-clash-sub AdGuardHome fail2ban xa-apply-qdisc xa-qdisc-sync.path xa-log-policy.timer xa-geo-update.timer
@@ -248,7 +248,8 @@ cmd_restore() {
     nginx -t || die "nginx config test failed after restore"
     if (( legacy )); then
         migrate_legacy_backup "$staging"
-    elif grep -q '^3x-ui-auto-firewall [01] 1$' "${staging}/services-state"; then
+    elif grep -q '^3x-ui-auto-firewall [01] 1$' "${staging}/services-state" ||
+         grep -qs '^enable_ufw()' "$staging/files/usr/local/lib/3x-ui-auto/firewall.sh"; then
         restore_port_policy
     fi
     if [[ -f /etc/fail2ban/jail.d/3x-ipl.conf ]]; then

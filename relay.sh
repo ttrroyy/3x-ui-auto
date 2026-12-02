@@ -1,0 +1,612 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+ask() {
+    while read -rp "$1" value; do
+        value=${value,,}
+        "$2" "$value" && return 0
+        echo 'Проверьте значение и введите его ещё раз.' >&2
+    done
+    die 'Ввод завершён.'
+}
+port_ok() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
+ip_ok() {
+    local octet
+    [[ $1 =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    for octet in ${1//./ }; do (( octet <= 255 )) || return 1; done
+}
+domain_ok() {
+    [[ ${#1} -le 253 && $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+route_ok() { [[ $1 == '-' ]] || domain_ok "$1"; }
+host_ok() { ip_ok "$1" || domain_ok "$1"; }
+edge_mode_ok() { [[ $1 == proxy || $1 == tcp || ( $1 == https && $name != '-' ) ]]; }
+origin_ok() { [[ $1 != "$name" ]] && domain_ok "$1"; }
+receive_mode_ok() { [[ $1 == reality || $1 == https ]]; }
+proto_ok() { [[ $1 == tcp || $1 == udp ]]; }
+receive_port_ok() {
+    port_ok "$1" && [[ $1 != 80 && $1 != 443 && $1 != 7443 && $1 != 8443 ]] &&
+        ! ssh_ports | grep -Fx "$1" >/dev/null || return 1
+    [[ $1 == "$legacy_port" || -f $stream/xa-receive-$1.conf || -z $(listener "$1") ]]
+}
+
+[[ $EUID == 0 ]] || die 'Запустите скрипт от root.'
+role=${1:-}
+[[ $role == edge || $role == receive ]] || die "Использование: bash $0 edge|receive"
+exec 9>/run/3x-ui-auto-relay.lock
+flock -n 9 || die 'Настройка прокидов уже запущена.'
+
+cfg=/etc/haproxy/haproxy.cfg
+cert_dir=/etc/haproxy/xa-relay-certs
+stream=/etc/nginx/stream-enabled
+helper=$(dirname -- "$(realpath -- "$0")")/assets/firewall.sh
+[[ -r $helper ]] || die 'Нужен checkout 3x-ui-auto с файлом assets/firewall.sh.'
+source "$helper"
+
+tmp=
+rollback=()
+cleanup() {
+    local code=$?
+    if (( code && ${#rollback[@]} )); then
+        "${rollback[@]}" || echo 'Автоматический откат не завершился.' >&2
+    fi
+    [[ -z $tmp ]] || rm -r -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+require_packages() {
+    local packages=() package binary
+    for package in "$@"; do
+        binary=$package
+        case $package in
+            nftables) binary=nft ;;
+            iproute2) binary=ss ;;
+            procps) binary=sysctl ;;
+            ca-certificates) binary=update-ca-certificates ;;
+        esac
+        command -v "$binary" >/dev/null || packages+=("$package")
+    done
+    if (( ${#packages[@]} )); then
+        apt-get update
+        apt-get -o DPkg::Lock::Timeout=300 install -y "${packages[@]}"
+    fi
+}
+
+listener() { ss -Hltn "sport = :$1"; }
+edge_port_ok() {
+    port_ok "$1" && { [[ -z $(listener "$1") ]] || grep -q "^$1 " <<< "$routes"; }
+}
+
+edge_routes() {
+    [[ ! -f $cfg ]] || awk '
+        $0=="# BEGIN 3x-ui-auto relay" { managed=1; next }
+        $0=="# END 3x-ui-auto relay" { managed=0 }
+        managed && /^# xa-route / { print $3, $4, $5, $6, $7 }
+    ' "$cfg"
+}
+
+edge_status() {
+    local port name host target mode status file
+    routes=$(edge_routes)
+    printf '\nПрокиды: протокол, публичный порт, SNI, назначение\n'
+    while read -r port name host target mode; do
+        [[ -n $port ]] || continue
+        status='не слушает'
+        if systemctl is-active --quiet haproxy && [[ -n $(listener "$port") ]]; then
+            status='слушает'
+        fi
+        printf '  TCP %s  %s  →  %s:%s (%s; %s)\n' "$port" "$name" "$host" "$target" "$mode" "$status"
+    done <<< "$routes"
+    for file in "$NFT_RELAY"/edge-udp-*.nft; do
+        [[ -f $file ]] || continue
+        read -r _ _ port host target < "$file"
+        status='не активен'
+        systemctl is-active --quiet "$NFT_RELAY_UNIT" && status='активен'
+        printf '  UDP %s  →  %s:%s (nftables; %s)\n' "$port" "$host" "$target" "$status"
+    done
+    if [[ -z $routes ]] && ! compgen -G "$NFT_RELAY/edge-udp-*.nft" >/dev/null; then
+        echo '  Список пуст.'
+    fi
+}
+
+build_edge() {
+    local port name host target mode route_port id=0 has_sni send
+    awk '
+        $0=="# BEGIN 3x-ui-auto relay" { managed=1; next }
+        $0=="# END 3x-ui-auto relay" { managed=0; next }
+        !managed { print }
+    ' "$cfg"
+    [[ -s $tmp/routes ]] || return 0
+    echo '# BEGIN 3x-ui-auto relay'
+    sed 's/^/# xa-route /' "$tmp/routes"
+    for port in $(awk '{ print $1 }' "$tmp/routes" | sort -un); do
+        printf '\nfrontend xa_relay_%s\n    bind 0.0.0.0:%s\n    mode tcp\n    option tcplog\n    timeout client 5m\n' "$port" "$port"
+        has_sni=$(awk -v port="$port" '$1==port && $2!="-" {print $2; exit}' "$tmp/routes")
+        if [[ -n $has_sni ]]; then
+            printf '    tcp-request inspect-delay 5s\n    tcp-request content accept if { req.ssl_hello_type 1 }\n'
+        fi
+        id=0
+        while read -r route_port name host target mode; do
+            id=$((id + 1))
+            [[ $route_port == "$port" ]] || continue
+            if [[ $name == '-' ]]; then
+                printf '    default_backend xa_relay_target_%s\n' "$id"
+            else
+                printf '    use_backend xa_relay_target_%s if { req.ssl_sni -i %s }\n' "$id" "$name"
+            fi
+        done < "$tmp/routes"
+    done
+    id=0
+    while read -r port name host target mode; do
+        id=$((id + 1))
+        if [[ $mode == https ]]; then
+            cat <<EOF
+
+backend xa_relay_target_$id
+    mode tcp
+    timeout connect 5s
+    timeout server 30s
+    server tls abns@xa_relay_tls_$id send-proxy-v2
+
+listen xa_relay_https_$id
+    bind abns@xa_relay_tls_$id accept-proxy ssl crt $cert_dir/$name.pem
+    mode http
+    no log
+    timeout client 30s
+    timeout server 30s
+    timeout connect 10s
+    http-request deny deny_status 405 unless { method GET HEAD }
+    http-request set-header Host $host
+    http-request set-header X-Forwarded-Proto https
+    server origin $host:$target ssl sni str($host) verify required verifyhost $host ca-file /etc/ssl/certs/ca-certificates.crt
+EOF
+            continue
+        fi
+        send=
+        [[ $mode == tcp ]] || send=' send-proxy-v2'
+        printf '\nbackend xa_relay_target_%s\n    mode tcp\n    timeout connect 10s\n    timeout server 5m\n    server target %s:%s%s\n' "$id" "$host" "$target" "$send"
+    done < "$tmp/routes"
+    echo '# END 3x-ui-auto relay'
+}
+
+edge_cert() {
+    local name=$1 lineage=/etc/letsencrypt/live/xa-relay-$1 hook
+    hook=/etc/letsencrypt/renewal-hooks/deploy/90-xa-relay
+    [[ -s $cert_dir/$name.pem && ! -s $lineage/fullchain.pem ]] && return 0
+    require_packages certbot
+    allow_port 80/tcp xa-edge-acme
+    if [[ ! -s $lineage/fullchain.pem ]]; then
+        [[ -z $(listener 80) ]] || die 'TCP-порт 80 занят. Освободите его для HTTP-01 или используйте готовый PEM.'
+        certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email \
+            --cert-name "xa-relay-$name" -d "$name"
+    fi
+    install -d -m 0700 "$cert_dir"
+    install -d -m 0755 "$(dirname "$hook")"
+    cat > "$hook" <<'HOOK'
+#!/bin/bash
+set -euo pipefail
+umask 077
+case ${RENEWED_LINEAGE:-} in /etc/letsencrypt/live/xa-relay-*) ;; *) exit 0 ;; esac
+name=${RENEWED_LINEAGE##*/xa-relay-}
+dir=/etc/haproxy/xa-relay-certs
+tmp=$(mktemp "$dir/.pem.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" > "$tmp"
+mv -f -- "$tmp" "$dir/$name.pem"
+if [[ ${1:-} != prepare ]] && grep -Fq "crt $dir/$name.pem" /etc/haproxy/haproxy.cfg; then
+    systemctl reload haproxy
+fi
+HOOK
+    chmod 0700 "$hook"
+    RENEWED_LINEAGE=$lineage "$hook" prepare
+    systemctl enable --now certbot.timer
+}
+
+rollback_edge() {
+    local port=$1 existing_port=$2 ok=0
+    mv -f -- "$tmp/previous" "$cfg" || ok=1
+    systemctl reload-or-restart haproxy || ok=1
+    if [[ -z $existing_port ]]; then drop_ufw_rules "xa-edge-$port" || ok=1; fi
+    return "$ok"
+}
+
+edit_edge() {
+    local action=$1 port name host target mode prior existing_port changed=0
+    require_packages iproute2
+    if [[ $action == add ]]; then
+        ask 'Публичный TCP-порт (например, 443): ' edge_port_ok
+    else
+        ask 'Публичный TCP-порт: ' port_ok
+    fi
+    port=$value
+    ask 'Домен SNI (или - для маршрута по умолчанию): ' route_ok; name=$value
+    existing_port=$(awk -v port="$port" '$1==port {print; exit}' <<< "$routes")
+    prior=$(awk -v port="$port" -v name="$name" '$1==port && $2==name {print; exit}' <<< "$routes")
+    if [[ $action == add ]]; then
+        echo 'Режимы: proxy — PROXY v2, tcp — обычный TCP, https — подписка с сертификатом.'
+        ask 'Режим [proxy/tcp/https]: ' edge_mode_ok
+        mode=$value
+        if [[ $mode == https ]]; then
+            ask 'Домен HTTPS-ориджина (должен отличаться от SNI): ' origin_ok
+        else
+            ask 'IPv4 или домен назначения: ' host_ok
+        fi
+        host=$value
+        ask 'TCP-порт назначения (обычно 443 для HTTPS): ' port_ok; target=$value
+        if [[ -n $prior && $prior != "$port $name $host $target $mode" ]]; then
+            echo 'Маршрут с этим портом и SNI уже есть. Удалите его перед заменой.'
+            return 0
+        fi
+    elif [[ -z $prior ]]; then
+        echo 'Такого маршрута нет.'
+        return
+    fi
+
+    require_packages haproxy ufw ca-certificates
+    tmp=$(mktemp -d /etc/haproxy/.xa-relay.XXXXXXXX)
+    cp -p -- "$cfg" "$tmp/previous"
+    if [[ $action == delete ]]; then
+        awk -v port="$port" -v name="$name" 'NF && !($1==port && $2==name)' <<< "$routes" > "$tmp/routes"
+    elif [[ -n $prior ]]; then
+        printf '%s\n' "$routes" > "$tmp/routes"
+    else
+        printf '%s' "$routes" > "$tmp/routes"
+        [[ -z $routes ]] || printf '\n' >> "$tmp/routes"
+        printf '%s %s %s %s %s\n' "$port" "$name" "$host" "$target" "$mode" >> "$tmp/routes"
+    fi
+    if [[ $action == add && $mode == https ]]; then
+        allow_ssh
+        enable_ufw
+        edge_cert "$name"
+    fi
+    build_edge > "$tmp/next"
+    haproxy -c -f "$tmp/next"
+    chmod --reference="$cfg" "$tmp/next"
+    chown --reference="$cfg" "$tmp/next"
+    allow_ssh
+    enable_ufw
+    rollback=(rollback_edge "$port" "$existing_port")
+    if [[ $action == add ]]; then allow_port "$port/tcp" "xa-edge-$port"; fi
+    if ! cmp -s "$tmp/next" "$cfg"; then
+        mv -f -- "$tmp/next" "$cfg"
+        changed=1
+    fi
+    systemctl is-enabled --quiet haproxy || systemctl enable haproxy
+    if (( changed )) || ! systemctl is-active --quiet haproxy ||
+        [[ $action == add && -z $(listener "$port") ]]; then
+        systemctl reload-or-restart haproxy
+    fi
+    if [[ $action == add ]]; then
+        [[ -n $(listener "$port") ]] || die "HAProxy не открыл TCP $port."
+    elif ! awk -v port="$port" '$1==port {found=1} END {exit !found}' "$tmp/routes"; then
+        drop_ufw_rules "xa-edge-$port"
+    fi
+    rollback=()
+}
+
+udp_route_rule() {
+    ufw route allow proto udp from any to "$1" port "$2" comment "xa-edge-udp-${1//./-}-$2"
+}
+
+drop_udp_route_rule() {
+    local host=$1 target=$2 file mapping_host mapping_target
+    for file in "$NFT_RELAY"/edge-udp-*.nft; do
+        [[ -f $file ]] || continue
+        read -r _ _ _ mapping_host mapping_target < "$file"
+        [[ $mapping_host != "$host" || $mapping_target != "$target" ]] || return 0
+    done
+    drop_ufw_rules "xa-edge-udp-${host//./-}-$target"
+}
+
+rollback_edge_udp() {
+    local file=$1 host=$2 target=$3 ok=0
+    if [[ -f $tmp/previous ]]; then
+        mv -f -- "$tmp/previous" "$file" || ok=1
+        udp_route_rule "$host" "$target" || ok=1
+    else
+        rm -f -- "$file" || ok=1
+        drop_udp_route_rule "$host" "$target" || ok=1
+    fi
+    apply_relay_nft || ok=1
+    return "$ok"
+}
+
+udp_edge_port_ok() {
+    port_ok "$1" && { [[ -f $NFT_RELAY/edge-udp-$1.nft ]] || [[ -z $(ss -Hlun "sport = :$1") ]]; }
+}
+
+edit_edge_udp() {
+    local action=$1 port host target file prior_host prior_target
+    require_packages iproute2
+    if [[ $action == add ]]; then
+        ask 'Публичный UDP-порт: ' udp_edge_port_ok
+    else
+        ask 'Публичный UDP-порт: ' port_ok
+    fi
+    port=$value
+    file=$NFT_RELAY/edge-udp-$port.nft
+    if [[ -f $file ]]; then
+        read -r _ _ _ prior_host prior_target < "$file"
+    elif [[ $action == delete ]]; then
+        echo 'Такого UDP-прокида нет.'
+        return
+    fi
+    if [[ $action == add ]]; then
+        ask 'IPv4 назначения: ' ip_ok; host=$value
+        ask 'UDP-порт назначения: ' port_ok; target=$value
+        if [[ -f $file && ( $host != "$prior_host" || $target != "$prior_target" ) ]]; then
+            echo 'На этом UDP-порту уже есть прокид. Удалите его перед заменой.'
+            return 0
+        fi
+    else
+        host=$prior_host target=$prior_target
+    fi
+    require_packages nftables ufw procps
+    allow_ssh
+    enable_ufw
+    install -d -m 0755 "$NFT_RELAY"
+    tmp=$(mktemp -d "$NFT_RELAY/.edit.XXXXXXXX")
+    if [[ -f $file ]]; then cp -p -- "$file" "$tmp/previous"; fi
+    rollback=(rollback_edge_udp "$file" "$host" "$target")
+    if [[ $action == add ]]; then
+        if [[ ! -f $RELAY_FORWARD_SYSCTL ]]; then
+            printf 'net.ipv4.ip_forward = 1\n' > "$RELAY_FORWARD_SYSCTL"
+        fi
+        if [[ $(sysctl -n net.ipv4.ip_forward) != 1 ]]; then
+            sysctl -p "$RELAY_FORWARD_SYSCTL"
+        fi
+        cat > "$tmp/next" <<EOF
+# xa-edge-udp $port $host $target
+add rule inet xa_relay prerouting iifname != "lo" meta nfproto ipv4 fib daddr type local udp dport $port ct mark set ct mark | $RELAY_UDP_MARK counter dnat ip to $host:$target
+add rule inet xa_relay forwarded_udp meta l4proto udp ct original proto-dst $port ct reply ip saddr $host ct reply proto-src $target accept
+add rule inet xa_relay forward ip daddr $host udp dport $target ct status != dnat drop
+add rule inet xa_relay postrouting ip daddr $host udp dport $target ct original proto-dst $port ct mark & $RELAY_UDP_MARK != 0 masquerade
+EOF
+        if ! cmp -s "$tmp/next" "$file" || ! systemctl is-active --quiet "$NFT_RELAY_UNIT"; then
+            mv -f -- "$tmp/next" "$file"
+            apply_relay_nft
+        fi
+        udp_route_rule "$host" "$target"
+    else
+        rm -f -- "$file"
+        apply_relay_nft
+        drop_udp_route_rule "$host" "$target"
+    fi
+    rollback=()
+}
+
+receive_status() {
+    local file port ip kind status empty=1
+    printf '\nПриёмы: протокол, порт, IPv4 VPS-прокидчика, назначение\n'
+    for file in "$stream"/xa-receive-*.conf "$stream"/timeweb.conf; do
+        [[ -f $file ]] || continue
+        empty=0
+        receive_info "$file"
+        status='не слушает'
+        [[ -z $(listener "$port") ]] || status='слушает'
+        printf '  TCP %s  ←  %s  →  %s (%s)\n' "$port" "$ip" "$kind" "$status"
+    done
+    for file in "$NFT_RELAY"/receive-udp-*.nft; do
+        [[ -f $file ]] || continue
+        empty=0
+        read -r _ _ port ip < "$file"
+        status='не слушает'
+        [[ -z $(ss -Hlun "sport = :$port") ]] || status='слушает'
+        printf '  UDP %s  ←  %s  →  локальный инбаунд (%s)\n' "$port" "$ip" "$status"
+    done
+    if (( empty )); then echo '  Список пуст.'; fi
+}
+
+receive_info() {
+    local file=$1
+    if [[ $file == "$stream/timeweb.conf" ]]; then
+        read -r port ip < <(awk '
+            $1=="listen" && $3=="proxy_protocol;" {port=$2}
+            $1=="set_real_ip_from" {ip=$2; sub(/;$/, "", ip)}
+            $1=="proxy_pass" && $2=="127.0.0.1:8443;" {reality=1}
+            END {if (port && ip && reality) print port, ip}
+        ' "$file") || die "Не распознан старый конфиг $file."
+        kind=reality
+    else
+        read -r _ _ port ip kind < "$file"
+    fi
+    port_ok "$port" && ip_ok "$ip" || die "Некорректный конфиг $file."
+}
+
+migrate_panel_firewall() {
+    require_packages ufw nftables
+    if [[ -f $CONFIG || -f $UNIT_PATH ]] || nft list table inet xa_host >/dev/null 2>&1 ||
+        ! LC_ALL=C ufw status | grep -Fx 'Status: active' >/dev/null; then
+        local udp
+        udp=$(sqlite3 /etc/x-ui/x-ui.db "SELECT DISTINCT port FROM inbounds WHERE enable AND protocol = 'hysteria' ORDER BY port;" | paste -sd, -)
+        install_firewall "$udp"
+    fi
+    if ! cmp -s "$helper" /usr/local/lib/3x-ui-auto/firewall.sh; then
+        install -D -m 0755 "$helper" /usr/local/lib/3x-ui-auto/firewall.sh
+    fi
+}
+
+rollback_receive() {
+    local proto=$1 port=$2 ip=$3 file=$4 nft_file=$5 ok=0
+    if [[ -f $tmp/nft-previous ]]; then
+        mv -f -- "$tmp/nft-previous" "$nft_file" || ok=1
+        allow_port "$port/$proto" "xa-receive-$proto-$port" || ok=1
+    else
+        if [[ -f $tmp/previous ]]; then receive_rule "$port" "$ip" || ok=1; fi
+        drop_ufw_rules "xa-receive-$proto-$port" || ok=1
+        rm -f -- "$nft_file" || ok=1
+    fi
+    apply_relay_nft || ok=1
+    if [[ $proto == tcp ]]; then
+        if [[ -f $tmp/previous ]]; then
+            mv -f -- "$tmp/previous" "$file" || ok=1
+        else
+            rm -f -- "$file" || ok=1
+        fi
+        systemctl reload nginx || ok=1
+    fi
+    return "$ok"
+}
+
+receive_prepare() {
+    local proto=$1 port=$2 ip=$3 file=${4:-}
+    migrate_panel_firewall
+    install -d -m 0755 "$NFT_RELAY"
+    tmp=$(mktemp -d "$NFT_RELAY/.edit.XXXXXXXX")
+    nft_file=$NFT_RELAY/receive-$proto-$port.nft
+    if [[ -f $file ]]; then cp -p -- "$file" "$tmp/previous"; fi
+    if [[ -f $nft_file ]]; then cp -p -- "$nft_file" "$tmp/nft-previous"; fi
+    rollback=(rollback_receive "$proto" "$port" "$ip" "$file" "$nft_file")
+}
+
+add_receive_firewall() {
+    local proto=$1 port=$2 ip=$3 nft_file=$4
+    receive_nft_rule "$proto" "$port" "$ip" "$tmp/nft-next"
+    if ! cmp -s "$tmp/nft-next" "$nft_file" || ! systemctl is-active --quiet "$NFT_RELAY_UNIT"; then
+        mv -f -- "$tmp/nft-next" "$nft_file"
+        apply_relay_nft
+    fi
+    allow_port "$port/$proto" "xa-receive-$proto-$port"
+    if [[ $proto == tcp ]]; then drop_ufw_rules "xa-receive-$port-(allow|deny)"; fi
+}
+
+delete_receive_firewall() {
+    local proto=$1 port=$2 nft_file=$3
+    drop_ufw_rules "xa-receive-$proto-$port"
+    if [[ $proto == tcp ]]; then drop_ufw_rules "xa-receive-$port-(allow|deny)"; fi
+    rm -f -- "$nft_file"
+    apply_relay_nft
+}
+
+edit_receive() {
+    local action=$1 port ip kind file target nft_file legacy_port=
+    local saved_ip saved_kind
+    if [[ -f $stream/timeweb.conf ]]; then
+        legacy_port=$(awk '$1=="listen" && $3=="proxy_protocol;" {print $2; exit}' "$stream/timeweb.conf")
+    fi
+    if [[ $action == add ]]; then
+        ask 'TCP-порт приёма (например, 2443): ' receive_port_ok
+    else
+        ask 'TCP-порт приёма: ' port_ok
+    fi
+    port=$value
+    file=$stream/xa-receive-$port.conf
+    [[ $legacy_port != "$port" ]] || file=$stream/timeweb.conf
+    if [[ -f $file ]]; then
+        receive_info "$file"
+        saved_ip=$ip
+        saved_kind=$kind
+    elif [[ $action == delete ]]; then
+        echo 'Такого приёма нет.'
+        return
+    fi
+    if [[ $action == add ]]; then
+        ask 'Публичный IPv4 сервера HAProxy: ' ip_ok; ip=$value
+        ask 'Назначение [reality/https]: ' receive_mode_ok; kind=$value
+        case $kind in
+            reality) target=8443 ;;
+            https) target=7443 ;;
+        esac
+        if [[ -f $file && ( $ip != "$saved_ip" || $kind != "$saved_kind" ) ]]; then
+            echo 'На этом TCP-порту уже есть приём. Удалите его перед заменой.'
+            return 0
+        fi
+        [[ $(listener "$target") == *"127.0.0.1:$target "* ]] || die "Служба на 127.0.0.1:$target не слушает."
+    fi
+
+    receive_prepare tcp "$port" "$ip" "$file"
+    if [[ $action == add ]]; then
+        add_receive_firewall tcp "$port" "$ip" "$nft_file"
+        if [[ ! -f $file ]]; then
+            cat > "$tmp/next" <<EOF
+# xa-receive $port $ip $kind
+server {
+    listen 0.0.0.0:$port proxy_protocol;
+    set_real_ip_from $ip;
+    proxy_protocol on;
+    proxy_pass 127.0.0.1:$target;
+}
+EOF
+            mv -f -- "$tmp/next" "$file"
+        fi
+        nginx -T > "$tmp/nginx"
+        grep -Fxq "# configuration file $file:" "$tmp/nginx" || die "Nginx не подключает $file."
+    else
+        rm -f -- "$file"
+        nginx -t
+    fi
+    systemctl reload nginx
+    if [[ $action == add ]]; then
+        for _ in {1..25}; do
+            [[ -z $(listener "$port") ]] || break
+            sleep .2
+        done
+        [[ -n $(listener "$port") ]] || die "Nginx не открыл TCP $port."
+    else
+        delete_receive_firewall tcp "$port" "$nft_file"
+    fi
+    rollback=()
+}
+
+udp_receive_port_ok() {
+    port_ok "$1" && ss -Hlun "sport = :$1" | awk '$4 !~ /^(127\.|\[::1\]:)/ {ok=1} END {exit !ok}'
+}
+
+edit_receive_udp() {
+    local action=$1 port ip prior= nft_file
+    if [[ $action == add ]]; then
+        ask 'UDP-порт уже запущенного инбаунда: ' udp_receive_port_ok
+    else
+        ask 'UDP-порт приёма: ' port_ok
+    fi
+    port=$value
+    if [[ -f $NFT_RELAY/receive-udp-$port.nft ]]; then
+        read -r _ _ _ prior < "$NFT_RELAY/receive-udp-$port.nft"
+    elif [[ $action == delete ]]; then
+        echo 'Такого UDP-приёма нет.'
+        return
+    fi
+    if [[ $action == add ]]; then
+        ask 'Публичный IPv4 сервера прокида: ' ip_ok; ip=$value
+        if [[ -n $prior && $ip != "$prior" ]]; then
+            echo 'На этом UDP-порту уже есть приём. Удалите его перед заменой.'
+            return 0
+        fi
+    else
+        ip=$prior
+    fi
+    receive_prepare udp "$port" "$ip"
+    if [[ $action == add ]]; then
+        add_receive_firewall udp "$port" "$ip" "$nft_file"
+    else
+        delete_receive_firewall udp "$port" "$nft_file"
+    fi
+    rollback=()
+}
+
+if [[ $role == receive ]]; then
+    [[ -f $stream/stream.conf && -f /etc/x-ui/x-ui.db ]] || die 'Штатная установка 3x-ui-auto не найдена.'
+fi
+
+while true; do
+    "${role}_status"
+    printf '\n1) Добавить  2) Удалить  0) Выход\n'
+    while true; do
+        read -rp '> ' value || break 2
+        [[ $value == [012] ]] && break
+    done
+    case $value in
+        1|2)
+            action=add
+            [[ $value == 1 ]] || action=delete
+            ask 'Протокол [tcp/udp]: ' proto_ok
+            if [[ $value == tcp ]]; then "edit_$role" "$action"; else "edit_${role}_udp" "$action"; fi
+            ;;
+        0) break ;;
+    esac
+    if [[ -n $tmp ]]; then rm -r -- "$tmp"; tmp=; fi
+done

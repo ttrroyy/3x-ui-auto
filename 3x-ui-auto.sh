@@ -5,7 +5,7 @@
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=l
 export NEEDRESTART_SUSPEND=1
-[[ $EUID -ne 0 ]] && { echo "Run as root: sudo bash $0"; exit 1; }
+[[ $EUID -ne 0 ]] && { echo "Запустите от root: sudo bash $0" >&2; exit 1; }
 
 # ─── Output helpers ──────────────────────────────────────────────────────────
 msg_ok()  { echo -e "\e[1;42m $1 \e[0m"; }
@@ -15,29 +15,26 @@ msg_inf() { echo -e "\e[1;34m$1\e[0m"; }
 echo
 _os_id=$(grep -oP '(?<=^ID=).+' /etc/os-release 2>/dev/null | tr -d '"')
 _os_ver=$(grep -oP '(?<=^VERSION_ID=).+' /etc/os-release 2>/dev/null | tr -d '"')
-echo "The OS release is: ${_os_id^} ${_os_ver}"
+echo "Система: ${_os_id^} ${_os_ver}"
 echo
 
 # ─── Pre-flight checks ───────────────────────────────────────────────────────
 check_os() {
-    [[ -r /etc/os-release ]] || { msg_err "Unable to read /etc/os-release"; exit 1; }
+    [[ -r /etc/os-release ]] || { msg_err "Не удалось прочитать /etc/os-release."; exit 1; }
     # shellcheck disable=SC1091
     . /etc/os-release
     case "${ID:-}:${VERSION_ID:-}" in
         ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) return 0 ;;
     esac
-    msg_err "Unsupported OS: ${ID:-} ${VERSION_ID:-}"
-    echo -e "\nThis script supports:\n  Ubuntu 24.04 / 26.04\n  Debian 12 / 13"
+    msg_err "Не поддерживается: ${ID:-} ${VERSION_ID:-}."
+    echo 'Поддерживаются Debian 12/13 и Ubuntu 24.04/26.04.'
     exit 1
 }
 
 check_cpu() {
     if grep -m1 'model name' /proc/cpuinfo 2>/dev/null | grep -qi 'QEMU'; then
-        msg_err "QEMU virtual CPU detected!"
-        echo -e "\nYour VPS is running with an emulated QEMU processor."
-        echo -e "Please contact your hosting provider and ask them to switch the CPU type"
-        echo -e "to \e[1;33mhost-passthrough\e[0m (expose real CPU model to the VM)."
-        echo -e "\nThis is required for correct operation of the Xray core."
+        msg_err 'VPS использует эмулируемый процессор QEMU.'
+        echo 'Для работы Xray попросите хостинг включить режим CPU host-passthrough.'
         exit 1
     fi
 }
@@ -69,19 +66,19 @@ CUSTOM_DOH_URL=""; CUSTOM_DOH_HOST=""; CUSTOM_DOH_IP=""
 
 usage() {
     cat <<'EOF'
-Usage:
+Команды:
   bash 3x-ui-auto.sh -install y [-version v3.11.0]
   bash 3x-ui-auto.sh -uninstall y
   bash 3x-ui-auto.sh -adguard y
   bash 3x-ui-auto.sh -adguard-uninstall y
   bash 3x-ui-auto.sh -sguard {y|status|uninstall}
   bash 3x-ui-auto.sh -btguard {y|status|uninstall}
-  bash 3x-ui-auto.sh -backup {y|list|restore <file>}
+  bash 3x-ui-auto.sh -backup {y|list|restore <файл>}
 EOF
 }
 
 require_arg_value() {
-    [[ $# -ge 2 && -n "${2:-}" && "${2:-}" != -* ]] || { msg_err "Option ${1} requires a value."; usage; exit 2; }
+    [[ $# -ge 2 && -n "${2:-}" && "${2:-}" != -* ]] || { msg_err "Укажите значение для ${1}."; usage; exit 2; }
 }
 
 while [ "$#" -gt 0 ]; do
@@ -100,13 +97,13 @@ while [ "$#" -gt 0 ]; do
             fi ;;
         -version)    require_arg_value "$@"; PANEL_VERSION="$2";   shift 2 ;;
         -h|--help)   usage; exit 0 ;;
-        *)           msg_err "Unknown option: $1"; usage; exit 2 ;;
+        *)           msg_err "Неизвестный параметр: $1"; usage; exit 2 ;;
     esac
 done
 
 _action_count=0
 for _v in "$INSTALL" "$UNINSTALL" "$ADGUARD_ONLY" "$ADGUARD_UNINSTALL"; do
-    [[ -z "$_v" || "$_v" == y ]] || { msg_err "Action options accept only the value: y"; usage; exit 2; }
+    [[ -z "$_v" || "$_v" == y ]] || { msg_err "Эта команда принимает только значение y."; usage; exit 2; }
     [[ "$_v" == y ]] && _action_count=$((_action_count + 1))
 done
 case "$GUARD_ACTION" in ''|y|status|uninstall) ;; *) usage; exit 2 ;; esac
@@ -115,7 +112,7 @@ case "$BACKUP_ACTION" in ''|y|list|restore) ;; *) usage; exit 2 ;; esac
 [[ -z "$GUARD_ACTION" ]] || _action_count=$((_action_count + 1))
 [[ -z "$TORRENT_ACTION" ]] || _action_count=$((_action_count + 1))
 [[ -z "$BACKUP_ACTION" ]] || _action_count=$((_action_count + 1))
-(( _action_count == 1 )) || { msg_err "Specify exactly one action."; usage; exit 2; }
+(( _action_count == 1 )) || { msg_err "Укажите одно действие за запуск."; usage; exit 2; }
 
 # ─── Generators ──────────────────────────────────────────────────────────────
 get_port() { echo $(( ((RANDOM<<15)|RANDOM) % 49152 + 10000 )); }
@@ -167,17 +164,15 @@ ask_choice() {
     local __var=$1 __question=$2 __count __i __item
     shift 2
     __count=$#
+    echo
+    msg_inf "$__question"
+    __i=1
+    for __item in "$@"; do echo "  $__i) $__item"; __i=$((__i + 1)); done
     while true; do
-        echo
-        msg_inf '────────────────────────────────────────────────────────────────────────────────'
-        msg_inf "$__question"
-        __i=1
-        for __item in "$@"; do echo "  $__i) $__item"; __i=$((__i + 1)); done
-        msg_inf '────────────────────────────────────────────────────────────────────────────────'
         echo -en "Выбор [1-${__count}]: "
         tty_read || return 1
         __item=${REPLY//[[:space:]]/}
-        if [[ "$__item" =~ ^[0-9]+$ ]] && (( __item >= 1 && __item <= __count )); then
+        if [[ "$__item" =~ ^[1-9][0-9]{0,2}$ ]] && (( __item <= __count )); then
             printf -v "$__var" '%s' "$__item"
             echo
             return 0
@@ -307,18 +302,16 @@ choose_domain() {
     local d
     get_server_ip
     [[ $IP4 =~ $IP4_REGEX ]] || { msg_err "Не удалось определить IPv4 сервера."; return 1; }
+    echo
+    msg_inf 'Домен для панели, подписок и подключений'
+    echo "A-запись домена должна указывать на ${IP4}."
     while true; do
-        echo
-        msg_inf '────────────────────────────────────────────────────────────────────────────────'
-        msg_inf "Домен для панели, подписок, REALITY, XHTTP и Hysteria 2"
-        echo "  Создайте A-запись домена на IP ${IP4}"
-        msg_inf '────────────────────────────────────────────────────────────────────────────────'
-        echo -en 'Домен: '
+        printf 'Домен: '
         tty_read || return 1
         d=$(printf '%s' "$REPLY" | tr -d '[:space:]' | LC_ALL=C tr '[:upper:]' '[:lower:]')
         [[ -n "$d" ]] || continue
         if [[ ! "$d" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-            msg_err "Некорректный домен: ${d}"
+            msg_err 'Введите доменное имя без https:// и пути.'
             continue
         fi
         if ! domain_a_ok "$d"; then
@@ -364,9 +357,12 @@ choose_xray_dns() {
             [[ "$DEPLOY_AGH" == 1 ]] || continue
         fi
         if [[ "$DNS_CHOICE" == 6 ]]; then
-            echo -en 'DoH URL: '
-            tty_read || return 1
-            resolved=$(resolve_doh_for_hosts "${REPLY//[[:space:]]/}" 2>/dev/null) || { msg_err 'Некорректный или недоступный DoH URL.'; continue; }
+            while true; do
+                echo -en 'DoH URL: '
+                tty_read || return 1
+                resolved=$(resolve_doh_for_hosts "${REPLY//[[:space:]]/}" 2>/dev/null) && break
+                msg_err 'Некорректный или недоступный DoH URL.'
+            done
             CUSTOM_DOH_HOST=$(sed -n 1p <<<"$resolved")
             CUSTOM_DOH_IP=$(sed -n 2p <<<"$resolved")
             CUSTOM_DOH_URL=$(sed -n 3p <<<"$resolved")
@@ -379,12 +375,10 @@ choose_hy2() {
     local p
     ask_choice DEPLOY_HY2 'Добавить инбаунд Hysteria 2?' 'Да' 'Нет' || return 1
     [[ "$DEPLOY_HY2" == 1 ]] || return 0
+    echo
+    msg_inf 'UDP-порт Hysteria 2'
     while true; do
-        echo
-        msg_inf '────────────────────────────────────────────────────────────────────────────────'
-        msg_inf 'UDP-порт для Hysteria 2:'
-        msg_inf '────────────────────────────────────────────────────────────────────────────────'
-        echo -en 'Порт (Enter - случайный доступный порт): '
+        printf 'Порт (Enter — выбрать свободный случайный порт): '
         tty_read || return 1
         p=${REPLY//[[:space:]]/}
         if [[ -z "$p" ]]; then
@@ -398,7 +392,7 @@ choose_hy2() {
             msg_ok "Выбран случайный порт Hysteria 2: ${hy2_port}/udp"
             break
         fi
-        if [[ ! "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+        if [[ ! "$p" =~ ^[1-9][0-9]{0,4}$ ]] || (( p > 65535 )); then
             msg_err "Некорректный порт."
             continue
         fi
@@ -733,8 +727,8 @@ PY_XA_LOG_POLICY
 install_packages() {
     local nginx_repair=0
     apt-get -y update || return 1
-    apt-get -o DPkg::Lock::Timeout=300 -y install curl wget jq bash sudo openssl nginx-full certbot python3-certbot-nginx sqlite3 nftables fail2ban \
-        python3 python3-systemd cron iproute2 logrotate tar ca-certificates psmisc || return 1
+    apt-get -o DPkg::Lock::Timeout=300 -y install curl wget jq bash sudo openssl nginx-full certbot python3-certbot-nginx sqlite3 ufw nftables fail2ban \
+        python3 python3-systemd cron iproute2 procps logrotate tar ca-certificates psmisc || return 1
     # A previous interrupted install can leave nginx installed without its config.
     [[ -f /etc/nginx/nginx.conf ]] || nginx_repair=1
     [[ -d /etc/nginx/sites-available && -d /etc/nginx/sites-enabled ]] || nginx_repair=1
@@ -785,8 +779,13 @@ get_ssl_certs() {
 # ─── Firewall ────────────────────────────────────────────────────────────────
 setup_firewall() {
     install -d -m 0755 "$LIB_DIR" || return 1
-    local firewall="$LIB_DIR/firewall.sh"
-    fetch_script "${GITHUB_RAW}/assets/firewall.sh" "$firewall.new" || return 1
+    local firewall="$LIB_DIR/firewall.sh" local_helper
+    local_helper="$(dirname -- "${BASH_SOURCE[0]}")/assets/firewall.sh"
+    if [[ -f $local_helper ]]; then
+        bash -n "$local_helper" && install -m 0755 "$local_helper" "$firewall.new" || return 1
+    else
+        fetch_script "${GITHUB_RAW}/assets/firewall.sh" "$firewall.new" || return 1
+    fi
     mv -f "$firewall.new" "$firewall" || return 1
     bash "$firewall" install "$hy2_port"
 }
@@ -2289,7 +2288,7 @@ uninstall_xui() {
     systemctl disable x-ui xa-clash-sub xa-apply-qdisc xa-qdisc-sync.path 2>/dev/null || true
     remove_cron_job
     if [[ -f "$LIB_DIR/firewall.sh" ]]; then
-        bash "$LIB_DIR/firewall.sh" remove || return 1
+        bash "$LIB_DIR/firewall.sh" remove "${1:-}" || return 1
     fi
     if systemctl is-active --quiet fail2ban; then fail2ban-client stop 3x-ipl >/dev/null 2>&1 || true; fi
     # Remove the panel's Fail2ban jail.
@@ -2367,7 +2366,7 @@ main() {
         printf '%s\n' "$reinstall_certs" > "$STATE_DIR/new-certificate" || return 1
     fi
     : > "$INSTALL_IN_PROGRESS_FILE"
-    for step in install_packages get_ssl_certs setup_firewall install_panel install_clash_subscription \
+    for step in install_packages setup_firewall get_ssl_certs install_panel install_clash_subscription \
                 configure_nginx "run_log_policy install" configure_xui_db apply_xray_template insert_hy2_inbound \
                 install_cover_site install_extra_geo tune_system patch_panel_bbr_script setup_cron; do
         $step || return 1
@@ -2429,7 +2428,7 @@ fi
 reinstall_certs=
 if existing_install_detected; then
     [[ -f "$STATE_DIR/owned-by-3x-ui-auto" ]] || {
-        msg_err "Found a panel not installed by 3x-ui-auto; refusing to remove it automatically."
+        msg_err 'Найдена панель, установленная другим способом. Скрипт не будет её удалять.'
         exit 1
     }
     if ! confirm_reinstall; then
@@ -2438,7 +2437,7 @@ if existing_install_detected; then
     fi
     reinstall_certs=$(cat "$STATE_DIR/new-certificate" 2>/dev/null)
     remove_panel reinstall || exit 1
-    msg_ok "Previous installation completely removed."
+    msg_ok 'Предыдущая установка удалена.'
 fi
 
 if ! main; then
