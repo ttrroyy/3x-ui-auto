@@ -10,32 +10,118 @@
 curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh -o 3x-ui-auto.sh && bash 3x-ui-auto.sh -install y
 ```
 
-Введите домен и выберите нужные компоненты. В конце скрипт покажет адрес панели и данные для входа. Создайте клиентов в панели и скопируйте их ссылки на подключение или подписку. Для дальнейшего управления запускайте тот же скрипт с нужным флагом.
+Введите домен и выберите нужные компоненты. В конце скрипт покажет адрес панели и данные для входа. Повторная установка после подтверждения удаляет прежнюю панель и клиентов. Сертификат того же домена используется повторно.
 
-| Флаг или команда | Действие |
-| --- | --- |
-| `-install y` | Установить. Повторный запуск после подтверждения удаляет прежнюю панель и клиентов, затем ставит заново. Сертификат того же домена используется повторно. |
-| `-install y -version v3.11.0` | Установить указанную версию. |
-| `-uninstall y` | Удалить панель, её компоненты и выданный установщиком сертификат. |
-| `-adguard y` | Включить AdGuard Home с DoH по `/dns-query`. Повторный запуск применяет настройки и сохраняет данные AdGuard. |
-| `-adguard-uninstall y` | Удалить AdGuard Home. |
-| `-sguard y` · `-sguard status` · `-sguard uninstall` | Установить или переустановить блокировку подсетей, проверить статус или удалить. |
-| `-btguard y` · `-btguard status` · `-btguard uninstall` | Установить или переустановить серверный фильтр BitTorrent, проверить статус или удалить. |
-| `-backup y` · `-backup list` · `-backup restore ФАЙЛ` | Создать, показать или восстановить архив. Архивы хранятся в `/var/backups/x-ui`. |
-| `bash relay.sh edge` | На публичном VPS: прокид TCP/UDP и HTTPS-подписки. |
-| `bash relay.sh receive` | На VPS с панелью: приём TCP/UDP только с IPv4 прокидчика. |
+**Установить конкретную версию** — замените `v3.11.0` на нужную:
 
-Команды `relay.sh` запускайте от root из папки скачанного репозитория.
+```bash
+curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh -o 3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -install y -version v3.11.0
+```
 
 **Порты.** UFW закрывает входящие порты по умолчанию. Установщик разрешает SSH, TCP 80/443 и UDP-порт Hysteria 2, если она включена. Enter в поле Hysteria 2 выбирает свободный случайный UDP-порт. Fail2ban (ограничение IP), блокировка подсетей и BitTorrent работают через nftables. При миграции старая таблица портов `xa_host` заменяется правилами UFW; остальные таблицы сохраняются. После удаления панели UFW остаётся включённым с доступом по SSH.
+
+## Прокиды и приёмы
+
+**На публичном VPS — настроить прокиды TCP/UDP и HTTPS-подписку:**
+
+```bash
+mkdir -p 3x-ui-relay/assets &&
+  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/relay.sh -o 3x-ui-relay/relay.sh &&
+  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/assets/firewall.sh -o 3x-ui-relay/assets/firewall.sh &&
+  bash 3x-ui-relay/relay.sh edge
+```
+
+**На VPS с панелью — настроить приём TCP/UDP с IPv4 прокидчика:**
+
+```bash
+mkdir -p 3x-ui-relay/assets &&
+  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/relay.sh -o 3x-ui-relay/relay.sh &&
+  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/assets/firewall.sh -o 3x-ui-relay/assets/firewall.sh &&
+  bash 3x-ui-relay/relay.sh receive
+```
+
+## Управление панелью
+
+Выполняйте команды от root из папки, где скачан `3x-ui-auto.sh`.
+
+**Включить AdGuard Home с DoH по `/dns-query`:**
+
+```bash
+bash 3x-ui-auto.sh -adguard y
+```
+
+**Удалить AdGuard Home:**
+
+```bash
+bash 3x-ui-auto.sh -adguard-uninstall y
+```
+
+**Создать резервную копию** в `/var/backups/x-ui`:
+
+```bash
+bash 3x-ui-auto.sh -backup y
+```
+
+**Показать резервные копии:**
+
+```bash
+bash 3x-ui-auto.sh -backup list
+```
+
+**Восстановить резервную копию** — укажите путь к архиву:
+
+```bash
+bash 3x-ui-auto.sh -backup restore /путь/к/архиву.tar.gz
+```
+
+**Удалить панель, её компоненты и выданный установщиком сертификат:**
+
+```bash
+bash 3x-ui-auto.sh -uninstall y
+```
 
 ## Фильтрация трафика
 
 **Подсети сканеров.** Блокируются новые входящие подключения из списков IPv4 и IPv6. SSH и адреса из `/etc/3x-ui-auto/guard-allow.cidr` исключены. Списки обновляются примерно раз в шесть часов. Переустановка сохраняет источники и исключения.
 
+**Включить или переустановить блокировку подсетей:**
+
+```bash
+bash 3x-ui-auto.sh -sguard y
+```
+
+**Проверить статус блокировки подсетей:**
+
+```bash
+bash 3x-ui-auto.sh -sguard status
+```
+
+**Удалить блокировку подсетей:**
+
+```bash
+bash 3x-ui-auto.sh -sguard uninstall
+```
+
 **BitTorrent.** Локальный [детектор VIBEHOST с nDPI](assets/vh-dpid) проверяет первые пакеты соединения, nftables блокирует подтверждённый поток. Шифрование может скрыть протокол. Правила маршрутизации, заданные в Xray, управляются через 3x-ui.
 
-После обновления старого общего guard фильтр BitTorrent устанавливается командой `-btguard y`.
+**Включить или переустановить фильтр BitTorrent:**
+
+```bash
+bash 3x-ui-auto.sh -btguard y
+```
+
+**Проверить статус фильтра BitTorrent:**
+
+```bash
+bash 3x-ui-auto.sh -btguard status
+```
+
+**Удалить фильтр BitTorrent:**
+
+```bash
+bash 3x-ui-auto.sh -btguard uninstall
+```
 
 **Источники:**
 
@@ -44,4 +130,10 @@ curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.
 - CyberOK Skipa — [skipa_cidr.txt](https://raw.githubusercontent.com/tread-lightly/CyberOK_Skipa_ips/main/lists/skipa_cidr.txt)
 - greatlists — [gn.lst](https://cdn.jsdelivr.net/gh/notacircle/greatlists@main/gn.lst), [sn.lst](https://cdn.jsdelivr.net/gh/notacircle/greatlists@main/sn.lst)
 
-`/etc/3x-ui-auto/guard-sources.list` заменяет стандартные источники, по одному HTTPS URL на строку. После правки исключений выполните `systemctl restart 3x-ui-guard.service`.
+`/etc/3x-ui-auto/guard-sources.list` заменяет стандартные источники, по одному HTTPS URL на строку.
+
+**Применить изменения после правки исключений:**
+
+```bash
+systemctl restart 3x-ui-guard.service
+```
