@@ -42,8 +42,7 @@ cfg=/etc/haproxy/haproxy.cfg
 cert_dir=/etc/haproxy/xa-relay-certs
 stream=/etc/nginx/stream-enabled
 helper=$(dirname -- "$(realpath -- "$0")")/assets/firewall.sh
-[[ -r $helper ]] || die 'Нужен checkout 3x-ui-auto с файлом assets/firewall.sh.'
-source "$helper"
+downloaded_helper=
 
 tmp=
 rollback=()
@@ -53,10 +52,21 @@ cleanup() {
         "${rollback[@]}" || echo 'Автоматический откат не завершился.' >&2
     fi
     [[ -z $tmp ]] || rm -r -- "$tmp"
+    [[ -z $downloaded_helper ]] || rm -f -- "$downloaded_helper"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ ! -r $helper ]]; then
+    downloaded_helper=$(mktemp)
+    helper=$downloaded_helper
+    curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' \
+        https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/assets/firewall.sh \
+        -o "$helper" || die 'Не удалось скачать модуль настройки портов.'
+fi
+bash -n "$helper"
+source "$helper"
 
 require_packages() {
     local packages=() package binary

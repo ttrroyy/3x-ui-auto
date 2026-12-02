@@ -7,7 +7,9 @@
 Нужны Debian 12/13 или Ubuntu 24.04/26.04, доступ root и домен с A-записью на IPv4 сервера панели. Для выпуска сертификата нужен доступ извне к TCP 80.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh -o 3x-ui-auto.sh && bash 3x-ui-auto.sh -install y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -install y
 ```
 
 Введите домен и выберите нужные компоненты. В конце скрипт покажет адрес панели и данные для входа. Повторная установка после подтверждения удаляет прежнюю панель и клиентов. Сертификат того же домена используется повторно.
@@ -15,7 +17,8 @@ curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.
 **Установить конкретную версию** — замените `v3.11.0` на нужную:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh -o 3x-ui-auto.sh &&
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
   bash 3x-ui-auto.sh -install y -version v3.11.0
 ```
 
@@ -26,59 +29,69 @@ curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.
 **На публичном VPS — настроить прокиды TCP/UDP и HTTPS-подписку:**
 
 ```bash
-mkdir -p 3x-ui-relay/assets &&
-  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/relay.sh -o 3x-ui-relay/relay.sh &&
-  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/assets/firewall.sh -o 3x-ui-relay/assets/firewall.sh &&
-  bash 3x-ui-relay/relay.sh edge
+curl -fsSLo relay.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/relay.sh &&
+  bash relay.sh edge
 ```
 
 **На VPS с панелью — настроить приём TCP/UDP с IPv4 прокидчика:**
 
 ```bash
-mkdir -p 3x-ui-relay/assets &&
-  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/relay.sh -o 3x-ui-relay/relay.sh &&
-  curl -fsSL https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/assets/firewall.sh -o 3x-ui-relay/assets/firewall.sh &&
-  bash 3x-ui-relay/relay.sh receive
+curl -fsSLo relay.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/relay.sh &&
+  bash relay.sh receive
 ```
 
 ## Управление панелью
 
-Выполняйте команды от root из папки, где скачан `3x-ui-auto.sh`.
+Выполняйте команды от root.
 
 **Включить AdGuard Home с DoH по `/dns-query`:**
 
 ```bash
-bash 3x-ui-auto.sh -adguard y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -adguard y
 ```
 
 **Удалить AdGuard Home:**
 
 ```bash
-bash 3x-ui-auto.sh -adguard-uninstall y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -adguard-uninstall y
 ```
 
 **Создать резервную копию** в `/var/backups/x-ui`:
 
 ```bash
-bash 3x-ui-auto.sh -backup y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -backup y
 ```
 
 **Показать резервные копии:**
 
 ```bash
-bash 3x-ui-auto.sh -backup list
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -backup list
 ```
 
 **Восстановить резервную копию** — укажите путь к архиву:
 
 ```bash
-bash 3x-ui-auto.sh -backup restore /путь/к/архиву.tar.gz
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -backup restore /путь/к/архиву.tar.gz
 ```
 
 **Удалить панель, её компоненты и выданный установщиком сертификат:**
 
 ```bash
-bash 3x-ui-auto.sh -uninstall y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -uninstall y
 ```
 
 ## Фильтрация трафика
@@ -88,19 +101,25 @@ bash 3x-ui-auto.sh -uninstall y
 **Включить или переустановить блокировку подсетей:**
 
 ```bash
-bash 3x-ui-auto.sh -sguard y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -sguard y
 ```
 
 **Проверить статус блокировки подсетей:**
 
 ```bash
-bash 3x-ui-auto.sh -sguard status
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -sguard status
 ```
 
 **Удалить блокировку подсетей:**
 
 ```bash
-bash 3x-ui-auto.sh -sguard uninstall
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -sguard uninstall
 ```
 
 **BitTorrent.** Локальный [детектор VIBEHOST с nDPI](assets/vh-dpid) проверяет первые пакеты соединения, nftables блокирует подтверждённый поток. Шифрование может скрыть протокол. Правила маршрутизации, заданные в Xray, управляются через 3x-ui.
@@ -108,19 +127,25 @@ bash 3x-ui-auto.sh -sguard uninstall
 **Включить или переустановить фильтр BitTorrent:**
 
 ```bash
-bash 3x-ui-auto.sh -btguard y
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -btguard y
 ```
 
 **Проверить статус фильтра BitTorrent:**
 
 ```bash
-bash 3x-ui-auto.sh -btguard status
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -btguard status
 ```
 
 **Удалить фильтр BitTorrent:**
 
 ```bash
-bash 3x-ui-auto.sh -btguard uninstall
+curl -fsSLo 3x-ui-auto.sh \
+  https://raw.githubusercontent.com/ttrroyy/3x-ui-auto/main/3x-ui-auto.sh &&
+  bash 3x-ui-auto.sh -btguard uninstall
 ```
 
 **Источники:**
