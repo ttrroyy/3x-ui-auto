@@ -290,13 +290,14 @@ EOF
 tunnel_key() {
     local action=$1 port=$2 peer=$3 key=$4
     if [[ $action == add ]]; then ensure_tunnel_user; fi
-    [[ -f $TUNNEL_KEYS ]] || [[ $action == add ]] || return 0
+    [[ -f $TUNNEL_KEYS || -f $TUNNEL_LIST ]] || [[ $action == add ]] || return 0
     if [[ -f $TUNNEL_KEYS ]]; then cp -p -- "$TUNNEL_KEYS" "$tmp/keys-previous"; fi
-    grep -v " xa-tunnel-$port\$" "$TUNNEL_KEYS" > "$tmp/keys" 2>/dev/null || true
-    if [[ $action == add ]]; then
-        printf 'restrict,port-forwarding,permitlisten="%s",from="%s" %s xa-tunnel-%s\n' \
-            "$port" "$peer" "$key" "$port" >> "$tmp/keys"
-    fi
+    if [[ -f $TUNNEL_LIST ]]; then cp -p -- "$TUNNEL_LIST" "$tmp/list-previous"; fi
+    tunnel_list | awk -v port="$port" 'NF == 4 && $1 != port' > "$tmp/list"
+    if [[ $action == add ]]; then printf '%s %s %s\n' "$port" "$peer" "$key" >> "$tmp/list"; fi
+    tunnel_keys_from_list "$tmp/list" > "$tmp/keys"
+    install -d -m 0755 "${TUNNEL_LIST%/*}"
+    install -m 0600 "$tmp/list" "$TUNNEL_LIST"
     install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys" "$TUNNEL_KEYS"
     # A removed key does not end a session that already logged in; other tunnels reconnect.
     if [[ $action == delete ]]; then pkill -u "$TUNNEL_USER" || true; fi
@@ -321,11 +322,17 @@ rollback_edge() {
     mv -f -- "$tmp/previous" "$cfg" || ok=1
     systemctl reload-or-restart haproxy || ok=1
     if [[ -z $existing_port ]]; then drop_ufw_rules "xa-edge-$port" || ok=1; fi
-    if [[ -f $tmp/keys-previous ]]; then
-        install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys-previous" "$TUNNEL_KEYS" || ok=1
-        sync_relay_peers || ok=1
-    elif [[ -f $tmp/keys ]]; then
-        rm -f -- "$TUNNEL_KEYS" || ok=1
+    if [[ -f $tmp/keys ]]; then
+        if [[ -f $tmp/keys-previous ]]; then
+            install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys-previous" "$TUNNEL_KEYS" || ok=1
+        else
+            rm -f -- "$TUNNEL_KEYS" || ok=1
+        fi
+        if [[ -f $tmp/list-previous ]]; then
+            mv -f -- "$tmp/list-previous" "$TUNNEL_LIST" || ok=1
+        else
+            rm -f -- "$TUNNEL_LIST" || ok=1
+        fi
         sync_relay_peers || ok=1
     fi
     return "$ok"

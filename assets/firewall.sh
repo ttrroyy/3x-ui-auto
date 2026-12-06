@@ -15,6 +15,8 @@ RELAY_PEERS=/etc/3x-ui-auto/relay-peers.cidr
 RELAY_STASH=/etc/3x-ui-auto/relay-stream
 RELAY_JAIL=/etc/fail2ban/jail.d/90-3x-ui-auto-relay.local
 TUNNEL_KEYS=/var/lib/3x-ui-auto/tunnel/.ssh/authorized_keys
+# Tunnels allowed on this node, "PORT IPV4 KEYTYPE KEY" per line; authorized_keys is built from it.
+TUNNEL_LIST=/etc/3x-ui-auto/relay-tunnels
 
 apply_relay_nft() {
     local file=/etc/systemd/system/$NFT_RELAY_UNIT
@@ -117,7 +119,29 @@ relay_receive_peers() {
 }
 
 relay_tunnel_peers() {
-    [[ ! -f $TUNNEL_KEYS ]] || grep -oE 'from="[0-9.]+"' "$TUNNEL_KEYS" | cut -d'"' -f2 || true
+    [[ ! -f $TUNNEL_KEYS ]] || grep -oE 'from="[0-9.,]+"' "$TUNNEL_KEYS" | cut -d'"' -f2 | tr , '\n' || true
+}
+
+# The tunnel list, or the one-line-per-port keys written before it existed.
+tunnel_list() {
+    if [[ -f $TUNNEL_LIST ]]; then
+        cat "$TUNNEL_LIST"
+    elif [[ -f $TUNNEL_KEYS ]]; then
+        sed -nE 's/^.*permitlisten="([0-9]+)",from="([0-9.]+)" (ssh-ed25519 [A-Za-z0-9+\/=]+) xa-tunnel-[0-9]+$/\1 \2 \3/p' "$TUNNEL_KEYS"
+    fi
+}
+
+# sshd applies the options of the first line holding a key, so each key gets one line with all
+# of its ports; a node opening two tunnels here would otherwise lose the second one.
+tunnel_keys_from_list() {
+    awk '{
+        key = $3 " " $4
+        if (!(key in ports)) order[++n] = key
+        ports[key] = ports[key] "permitlisten=\"" $1 "\","
+        if (index("," ips[key] ",", "," $2 ",") == 0) ips[key] = ips[key] (ips[key] == "" ? "" : ",") $2
+    } END {
+        for (i = 1; i <= n; i++) printf "restrict,port-forwarding,%sfrom=\"%s\" %s xa-tunnel\n", ports[order[i]], ips[order[i]], order[i]
+    }' "$1"
 }
 
 relay_jail_text() {

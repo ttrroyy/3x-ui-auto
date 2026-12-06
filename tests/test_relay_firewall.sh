@@ -46,6 +46,17 @@ grep -qx 'ignoreip = 127.0.0.1/8 ::1 203.0.113.7 203.0.113.8 203.0.113.9' "$RELA
 sync_relay_peers
 [[ $(grep -c -- '^-t$' "$t/f2b") == 3 ]]
 
+# Old one-line-per-port keys migrate; one key with two ports and two IPs stays one line.
+TUNNEL_LIST=$t/list
+tunnel_list > "$t/l"
+[[ $(cat "$t/l") == '20443 198.51.100.5 ssh-ed25519 AAAA' ]]
+printf '20444 198.51.100.6 ssh-ed25519 AAAA\n20500 198.51.100.7 ssh-ed25519 BBBB\n' >> "$t/l"
+tunnel_keys_from_list "$t/l" > "$TUNNEL_KEYS"
+[[ $(cat "$TUNNEL_KEYS") == "$(printf '%s\n' \
+    'restrict,port-forwarding,permitlisten="20443",permitlisten="20444",from="198.51.100.5,198.51.100.6" ssh-ed25519 AAAA xa-tunnel' \
+    'restrict,port-forwarding,permitlisten="20500",from="198.51.100.7" ssh-ed25519 BBBB xa-tunnel')" ]]
+[[ $(relay_tunnel_peers | sort | tr '\n' ' ') == '198.51.100.5 198.51.100.6 198.51.100.7 ' ]]
+
 rm -f "$NFT_RELAY"/receive-*.nft "$TUNNEL_KEYS"
 sync_relay_peers
 [[ ! -e $RELAY_PEERS && ! -e $RELAY_JAIL ]]
