@@ -9,6 +9,12 @@ NFT_RELAY=/etc/3x-ui-auto/relay-nft
 NFT_RELAY_UNIT=3x-ui-auto-relay-nft.service
 RELAY_FORWARD_SYSCTL=/etc/sysctl.d/90-3x-ui-auto-relay.conf
 RELAY_UDP_MARK=0x20000000
+RELAY_STREAM=/etc/nginx/stream-enabled
+RELAY_PEERS=/etc/3x-ui-auto/relay-peers.cidr
+# A reinstall purges nginx with /etc/nginx, so receive configs wait here until the next install.
+RELAY_STASH=/etc/3x-ui-auto/relay-stream
+RELAY_JAIL=/etc/fail2ban/jail.d/90-3x-ui-auto-relay.local
+TUNNEL_KEYS=/var/lib/3x-ui-auto/tunnel/.ssh/authorized_keys
 
 apply_relay_nft() {
     local file=/etc/systemd/system/$NFT_RELAY_UNIT
@@ -54,11 +60,122 @@ EOF
     systemctl reload-or-restart "$NFT_RELAY_UNIT"
 }
 
+# With no relay rules left (an edge on this host keeps its own), the table and its unit go too.
+remove_relay_nft_if_empty() {
+    if compgen -G "$NFT_RELAY/*.nft" >/dev/null; then return 0; fi
+    systemctl disable --now "$NFT_RELAY_UNIT" 2>/dev/null || true
+    nft delete table inet xa_relay 2>/dev/null || true
+    rm -rf -- "/etc/systemd/system/$NFT_RELAY_UNIT" "$NFT_RELAY"
+    rmdir --ignore-fail-on-non-empty "${NFT_RELAY%/*}" 2>/dev/null || true
+    systemctl daemon-reload
+}
+
 receive_nft_rule() {
     local proto=$1 port=$2 ip=$3 out=$4
     printf '# xa-receive %s %s\n' "$port" "$ip" > "$out"
     printf 'add rule inet xa_relay input iifname != "lo" %s dport %s ip saddr != %s counter drop\n' "$proto" "$port" "$ip" >> "$out"
     printf 'add rule inet xa_relay input iifname != "lo" meta nfproto ipv6 %s dport %s counter drop\n' "$proto" "$port" >> "$out"
+}
+
+# A separate UDP port, open only to the relay, leads to the inbound; direct clients keep its own port.
+receive_udp_nft_rule() {
+    local port=$1 ip=$2 target=$3 out=$4
+    printf '# xa-receive-udp %s %s %s\n' "$port" "$ip" "$target" > "$out"
+    printf 'add rule inet xa_relay prerouting iifname != "lo" ip saddr %s udp dport %s counter redirect to :%s\n' "$ip" "$port" "$target" >> "$out"
+}
+
+# UFW rules follow the receive files: TCP and old UDP receives open their port, new UDP receives
+# open the inbound port (UFW sees the port after the redirect).
+sync_receive_ufw() {
+    local file tag port ip target kind wanted=' '
+    for file in "$NFT_RELAY"/receive-*.nft; do
+        [[ -f $file ]] || continue
+        read -r _ tag port ip target < "$file"
+        if [[ $tag == xa-receive-udp ]]; then
+            port=$target kind=udp tag=xa-receive-hy2-$target
+        else
+            kind=${file##*/receive-} kind=${kind%%-*}
+            tag=xa-receive-$kind-$port
+        fi
+        allow_port "$port/$kind" "$tag"
+        wanted+="$tag "
+    done
+    while read -r tag; do
+        if [[ -n $tag && $wanted != *" $tag "* ]]; then drop_ufw_rules "$tag"; fi
+    done < <(LC_ALL=C ufw status numbered | grep -oE '# xa-receive-(tcp|udp|hy2)-[0-9]+$' | cut -c3- | sort -u || true)
+}
+
+relay_receive_peers() {
+    local file
+    for file in "$RELAY_STREAM"/xa-receive-*.conf "$NFT_RELAY"/receive-*.nft; do
+        [[ -f $file ]] || continue
+        awk 'NR==1 {print $4}' "$file"
+    done
+    if [[ -f $RELAY_STREAM/timeweb.conf ]]; then
+        awk '$1=="set_real_ip_from" {ip=$2; sub(/;$/, "", ip); print ip}' "$RELAY_STREAM/timeweb.conf"
+    fi
+}
+
+relay_tunnel_peers() {
+    [[ ! -f $TUNNEL_KEYS ]] || grep -oE 'from="[0-9.]+"' "$TUNNEL_KEYS" | cut -d'"' -f2 || true
+}
+
+relay_jail_text() {
+    local prefix=$1 receive=$2 tunnel=$3
+    [[ -z $receive ]] || printf '[3x-ipl]\nignoreip = %s%s\n\n' "$prefix" "$receive"
+    [[ -z $tunnel ]] || printf '[sshd]\nignoreip = %s%s\n' "$prefix" "$tunnel"
+}
+
+# One relay address carries many clients (UDP relays hide them all behind it), so Fail2ban and
+# the scanner guard never block relay peers: 3x-ipl ignores receive peers, sshd ignores tunnel peers.
+sync_relay_peers() {
+    local receive tunnel all next changed=0
+    receive=$(relay_receive_peers | grep -E '^[0-9]+(\.[0-9]+){3}$' | sort -u | paste -sd' ' -) || true
+    tunnel=$(relay_tunnel_peers | sort -u | paste -sd' ' -) || true
+    all=$(printf '%s\n' $receive $tunnel | sort -u)
+    if [[ -n $all ]]; then
+        install -d -m 0755 "${RELAY_PEERS%/*}"
+        if [[ $(cat "$RELAY_PEERS" 2>/dev/null) != "$all" ]]; then
+            printf '%s\n' "$all" > "$RELAY_PEERS"
+            changed=1
+        fi
+    elif [[ -f $RELAY_PEERS ]]; then
+        rm -f -- "$RELAY_PEERS"
+        changed=1
+    fi
+    if (( changed )) && systemctl is-active --quiet 3x-ui-guard.service; then
+        systemctl restart 3x-ui-guard.service
+    fi
+
+    [[ -d ${RELAY_JAIL%/*} ]] || return 0
+    local current previous= extend plain
+    current=$(cat "$RELAY_JAIL" 2>/dev/null) || true
+    # Extend an ignoreip set elsewhere; fail2ban rejects %(known/...) when nothing sets it.
+    extend=$(relay_jail_text '%(known/ignoreip)s ' "$receive" "$tunnel")
+    plain=$(relay_jail_text '127.0.0.1/8 ::1 ' "$receive" "$tunnel")
+    [[ $current != "$extend" && $current != "$plain" ]] || return 0
+    [[ ! -f $RELAY_JAIL ]] || previous=$current
+    if [[ -z $extend ]]; then
+        rm -f -- "$RELAY_JAIL"
+    elif ! command -v fail2ban-client >/dev/null; then
+        printf '%s\n' "$extend" > "$RELAY_JAIL"
+    else
+        for next in "$extend" "$plain"; do
+            printf '%s\n' "$next" > "$RELAY_JAIL"
+            if fail2ban-client -t >/dev/null 2>&1; then break; fi
+            next=
+        done
+        if [[ -z $next ]]; then
+            if [[ -n $previous ]]; then printf '%s\n' "$previous" > "$RELAY_JAIL"; else rm -f -- "$RELAY_JAIL"; fi
+            echo 'Fail2ban не принял исключения для адресов каскадов.' >&2
+            return 1
+        fi
+    fi
+    command -v fail2ban-client >/dev/null || return 0
+    if systemctl is-active --quiet fail2ban; then
+        fail2ban-client reload >/dev/null
+        [[ -z $all ]] || fail2ban-client unban $all >/dev/null 2>&1 || true
+    fi
 }
 
 ssh_ports() {
@@ -133,6 +250,14 @@ receive_rule() {
 install_firewall() {
     local udp=${1:-} port ip file kind
     [[ $udp =~ ^([1-9][0-9]*(,[1-9][0-9]*)*)?$ ]]
+    if [[ -d $RELAY_STASH ]]; then
+        install -d -m 0755 /etc/nginx/stream-enabled
+        for file in "$RELAY_STASH"/*.conf; do
+            [[ -f $file ]] || continue
+            mv -n -- "$file" /etc/nginx/stream-enabled/
+        done
+        rm -rf -- "$RELAY_STASH"
+    fi
     allow_ssh
     allow_port 80/tcp xa-panel-web-80
     allow_port 443/tcp xa-panel-web-443
@@ -159,12 +284,7 @@ install_firewall() {
     fi
     if compgen -G "$NFT_RELAY/receive-*.nft" >/dev/null; then
         apply_relay_nft
-        for file in "$NFT_RELAY"/receive-*.nft; do
-            read -r _ _ port ip < "$file"
-            kind=${file##*/receive-}
-            kind=${kind%%-*}
-            allow_port "$port/$kind" "xa-receive-$kind-$port"
-        done
+        sync_receive_ufw
     fi
     enable_ufw
     drop_ufw_rules 'xa-receive-[0-9]+-(allow|deny)'
@@ -241,17 +361,32 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         install) install_firewall "${2:-}" ;;
         remove)
             drop_ufw_rules 'xa-panel-.*'
-            if [[ ${2:-} != reinstall ]]; then
+            if [[ ${2:-} == reinstall ]]; then
+                for file in /etc/nginx/stream-enabled/xa-receive-*.conf /etc/nginx/stream-enabled/timeweb.conf; do
+                    [[ -f $file ]] || continue
+                    install -d -m 0700 "$RELAY_STASH"
+                    cp -p -- "$file" "$RELAY_STASH/"
+                done
+            else
                 rm -f -- /etc/nginx/stream-enabled/xa-receive-*.conf
                 drop_ufw_rules 'xa-receive-.*'
                 if compgen -G "$NFT_RELAY/receive-*.nft" >/dev/null; then
                     rm -f -- "$NFT_RELAY"/receive-*.nft
                     apply_relay_nft
                 fi
+                for file in /etc/systemd/system/xa-tunnel-*.service; do
+                    [[ -f $file ]] || continue
+                    systemctl disable --now "${file##*/}" || true
+                    rm -f -- "$file"
+                done
+                rm -rf -- /etc/3x-ui-auto/tunnel
+                systemctl daemon-reload
+                sync_relay_peers || true
+                remove_relay_nft_if_empty
             fi
             remove_old_firewall
             ;;
-        iplimit) configure_iplimit "${2:-}" ;;
+        iplimit) configure_iplimit "${2:-}" && sync_relay_peers ;;
         *) exit 2 ;;
     esac
 fi

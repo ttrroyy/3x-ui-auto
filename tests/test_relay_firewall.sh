@@ -1,0 +1,52 @@
+#!/bin/bash
+# UFW follows the receive files; relay peers reach the Fail2ban and guard exclusions.
+set -euo pipefail
+source "$(dirname "$0")/../assets/firewall.sh"
+t=$(mktemp -d)
+trap 'rm -rf -- "$t"' EXIT
+NFT_RELAY=$t/nft RELAY_STREAM=$t/stream RELAY_PEERS=$t/peers RELAY_JAIL=$t/jail.d/relay.local TUNNEL_KEYS=$t/keys
+mkdir -p "$NFT_RELAY" "$RELAY_STREAM" "$t/jail.d"
+systemctl() { return 1; }
+fail2ban-client() { echo "$*" >> "$t/f2b"; }
+# UFW rules as "PORT TAG" lines.
+ufw() {
+    case $1 in
+        show) sed -E "s/^([^ ]+) (.*)$/ufw allow \1 comment '\2'/" "$t/ufw" ;;
+        allow) echo "$2 $4" >> "$t/ufw" ;;
+        status) awk '{printf "[%2d] %s ALLOW IN Anywhere # %s\n", NR, $1, $2}' "$t/ufw" ;;
+        --force) sed -i "${3}d" "$t/ufw" ;;
+    esac
+}
+
+printf '2096/udp xa-panel-hy2-2096\n1111/tcp xa-receive-tcp-1111\n22/tcp ssh\n' > "$t/ufw"
+receive_udp_nft_rule 30000 203.0.113.7 2096 "$NFT_RELAY/receive-udp-30000.nft"
+receive_udp_nft_rule 30001 203.0.113.8 5555 "$NFT_RELAY/receive-udp-30001.nft"
+receive_nft_rule udp 4444 203.0.113.9 "$NFT_RELAY/receive-udp-4444.nft"
+receive_nft_rule tcp 2443 203.0.113.7 "$NFT_RELAY/receive-tcp-2443.nft"
+grep -qx 'add rule inet xa_relay prerouting iifname != "lo" ip saddr 203.0.113.7 udp dport 30000 counter redirect to :2096' \
+    "$NFT_RELAY/receive-udp-30000.nft"
+sync_receive_ufw
+# The receive port itself stays closed; the inbound port opens once; stale tags go.
+[[ $(sort "$t/ufw") == "$(printf '%s\n' '2096/udp xa-panel-hy2-2096' '22/tcp ssh' '2443/tcp xa-receive-tcp-2443' \
+    '4444/udp xa-receive-udp-4444' '5555/udp xa-receive-hy2-5555' | sort)" ]]
+
+printf 'restrict,port-forwarding,permitlisten="20443",from="198.51.100.5" ssh-ed25519 AAAA xa-tunnel-20443\n' > "$TUNNEL_KEYS"
+sync_relay_peers
+[[ $(cat "$RELAY_PEERS") == "$(printf '%s\n' 198.51.100.5 203.0.113.7 203.0.113.8 203.0.113.9)" ]]
+grep -qx 'ignoreip = %(known/ignoreip)s 203.0.113.7 203.0.113.8 203.0.113.9' "$RELAY_JAIL"
+grep -qx 'ignoreip = %(known/ignoreip)s 198.51.100.5' "$RELAY_JAIL"
+[[ $(grep -c '^\[' "$RELAY_JAIL") == 2 ]]
+grep -qx -- '-t' "$t/f2b"
+
+# Stock jail.conf sets no ignoreip, and fail2ban rejects %(known/ignoreip)s then.
+fail2ban-client() { echo "$*" >> "$t/f2b"; [[ $1 != -t ]] || ! grep -q known/ "$RELAY_JAIL"; }
+rm -f "$RELAY_JAIL"
+sync_relay_peers
+grep -qx 'ignoreip = 127.0.0.1/8 ::1 203.0.113.7 203.0.113.8 203.0.113.9' "$RELAY_JAIL"
+sync_relay_peers
+[[ $(grep -c -- '^-t$' "$t/f2b") == 3 ]]
+
+rm -f "$NFT_RELAY"/receive-*.nft "$TUNNEL_KEYS"
+sync_relay_peers
+[[ ! -e $RELAY_PEERS && ! -e $RELAY_JAIL ]]
+echo ok

@@ -5,7 +5,7 @@ umask 077
 die() { printf '%s\n' "$*" >&2; exit 1; }
 ask() {
     while read -rp "$1" value; do
-        value=${value,,}
+        [[ ${3:-} == raw ]] || value=${value,,}
         "$2" "$value" && return 0
         echo 'Проверьте значение и введите его ещё раз.' >&2
     done
@@ -25,7 +25,7 @@ host_ok() { ip_ok "$1" || domain_ok "$1"; }
 edge_mode_ok() { [[ $1 == proxy || $1 == tcp || ( $1 == https && $name != '-' ) ]]; }
 origin_ok() { [[ $1 != "$name" ]] && domain_ok "$1"; }
 receive_mode_ok() { [[ $1 == reality || $1 == https ]]; }
-proto_ok() { [[ $1 == tcp || $1 == udp ]]; }
+proto_ok() { [[ $1 == tcp || $1 == udp || $1 == ssh ]]; }
 receive_port_ok() {
     port_ok "$1" && [[ $1 != 80 && $1 != 443 && $1 != 7443 && $1 != 8443 ]] &&
         ! ssh_ports | grep -Fx "$1" >/dev/null || return 1
@@ -41,6 +41,9 @@ flock -n 9 || die 'Настройка прокидов уже запущена.'
 cfg=/etc/haproxy/haproxy.cfg
 cert_dir=/etc/haproxy/xa-relay-certs
 stream=/etc/nginx/stream-enabled
+TUNNEL_USER=xa-tunnel
+TUNNEL_DIR=/etc/3x-ui-auto/tunnel
+SSHD_TUNNEL=/etc/ssh/sshd_config.d/90-3x-ui-auto-tunnel.conf
 helper=$(dirname -- "$(realpath -- "$0")")/assets/firewall.sh
 downloaded_helper=
 
@@ -77,6 +80,7 @@ require_packages() {
             iproute2) binary=ss ;;
             procps) binary=sysctl ;;
             ca-certificates) binary=update-ca-certificates ;;
+            openssh-client) binary=ssh ;;
         esac
         command -v "$binary" >/dev/null || packages+=("$package")
     done
@@ -87,6 +91,14 @@ require_packages() {
 }
 
 listener() { ss -Hltn "sport = :$1"; }
+# A reload returns before the new worker binds its ports.
+wait_listener() {
+    for _ in {1..25}; do
+        [[ -z $(listener "$1") ]] || return 0
+        sleep .2
+    done
+    return 1
+}
 edge_port_ok() {
     port_ok "$1" && { [[ -z $(listener "$1") ]] || grep -q "^$1 " <<< "$routes"; }
 }
@@ -108,6 +120,9 @@ edge_status() {
         status='не слушает'
         if systemctl is-active --quiet haproxy && [[ -n $(listener "$port") ]]; then
             status='слушает'
+        fi
+        if [[ $mode == ssh ]]; then
+            if [[ -n $(listener "$target") ]]; then status+='; туннель подключён'; else status+='; туннель не подключён'; fi
         fi
         printf '  TCP %s  %s  →  %s:%s (%s; %s)\n' "$port" "$name" "$host" "$target" "$mode" "$status"
     done <<< "$routes"
@@ -216,16 +231,108 @@ HOOK
     systemctl enable --now certbot.timer
 }
 
+tunnel_port_ok() {
+    port_ok "$1" && [[ -z $(listener "$1") ]] &&
+        ! awk -v port="$1" '$3=="127.0.0.1" && $4==port {found=1} END {exit !found}' <<< "$routes"
+}
+pubkey_ok() {
+    [[ $1 =~ ^ssh-ed25519\ AAAA[A-Za-z0-9+/]+=*(\ .*)?$ ]] && ssh-keygen -l -f - <<< "$1" >/dev/null 2>&1
+}
+
+# The foreign node logs in as xa-tunnel only to open its -R listener on 127.0.0.1 here.
+ensure_tunnel_user() {
+    local home=${TUNNEL_KEYS%/.ssh/*} before acl
+    if ! id -u "$TUNNEL_USER" >/dev/null 2>&1; then
+        install -d -m 0755 "${home%/*}"
+        useradd --system --user-group --home-dir "$home" --create-home --shell /usr/sbin/nologin "$TUNNEL_USER"
+        # "!" would mark the account locked for sshd without PAM.
+        usermod -p '*' "$TUNNEL_USER"
+    fi
+    install -d -m 0700 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$home/.ssh"
+    if [[ ! -f $SSHD_TUNNEL ]]; then
+        grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config ||
+            die 'sshd не подключает /etc/ssh/sshd_config.d/*.conf.'
+        before=$(sshd -T)
+        cat > "$SSHD_TUNNEL" <<EOF
+# 3x-ui-auto: reverse tunnels from foreign nodes.
+Match User $TUNNEL_USER
+    AuthorizedKeysFile .ssh/authorized_keys
+    PubkeyAuthentication yes
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AllowTcpForwarding remote
+    GatewayPorts no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY no
+    ClientAliveInterval 15
+    ClientAliveCountMax 3
+EOF
+        # The block must not change settings of other users.
+        if ! sshd -t || [[ $(sshd -T) != "$before" ]]; then
+            rm -f -- "$SSHD_TUNNEL"
+            die 'Настройка sshd для туннеля не прошла проверку.'
+        fi
+        systemctl try-reload-or-restart ssh.service
+    fi
+    # Not grep -q: an early exit breaks the pipe and pipefail fails the check.
+    sshd -T -C "user=$TUNNEL_USER,host=localhost,addr=127.0.0.1" | grep -Ex 'allowtcpforwarding (yes|remote)' >/dev/null ||
+        die "sshd запрещает пользователю $TUNNEL_USER обратный проброс."
+    acl=$(sshd -T | awk '$1=="allowusers" || $1=="allowgroups" {print $1, $2}')
+    if [[ -n $acl ]] && ! grep -Eq "^(allowusers $TUNNEL_USER(@.*)?|allowgroups $TUNNEL_USER)\$" <<< "$acl"; then
+        die "В sshd заданы AllowUsers или AllowGroups: добавьте туда $TUNNEL_USER и запустите снова."
+    fi
+}
+
+tunnel_key() {
+    local action=$1 port=$2 peer=$3 key=$4
+    if [[ $action == add ]]; then ensure_tunnel_user; fi
+    [[ -f $TUNNEL_KEYS ]] || [[ $action == add ]] || return 0
+    if [[ -f $TUNNEL_KEYS ]]; then cp -p -- "$TUNNEL_KEYS" "$tmp/keys-previous"; fi
+    grep -v " xa-tunnel-$port\$" "$TUNNEL_KEYS" > "$tmp/keys" 2>/dev/null || true
+    if [[ $action == add ]]; then
+        printf 'restrict,port-forwarding,permitlisten="%s",from="%s" %s xa-tunnel-%s\n' \
+            "$port" "$peer" "$key" "$port" >> "$tmp/keys"
+    fi
+    install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys" "$TUNNEL_KEYS"
+    # A removed key does not end a session that already logged in; other tunnels reconnect.
+    if [[ $action == delete ]]; then pkill -u "$TUNNEL_USER" || true; fi
+}
+
+# The certificate goes with the last HTTPS route of its name, port 80 with the last HTTPS route.
+drop_edge_cert() {
+    local name=$1
+    awk -v name="$name" '$2==name && $5=="https" {found=1} END {exit !found}' "$tmp/routes" && return 0
+    if [[ -d /etc/letsencrypt/live/xa-relay-$name ]]; then
+        certbot delete --non-interactive --cert-name "xa-relay-$name" || true
+    fi
+    rm -f -- "$cert_dir/$name.pem"
+    if ! awk '$5=="https" {found=1} END {exit !found}' "$tmp/routes"; then
+        drop_ufw_rules xa-edge-acme
+        rm -f -- /etc/letsencrypt/renewal-hooks/deploy/90-xa-relay
+    fi
+}
+
 rollback_edge() {
     local port=$1 existing_port=$2 ok=0
     mv -f -- "$tmp/previous" "$cfg" || ok=1
     systemctl reload-or-restart haproxy || ok=1
     if [[ -z $existing_port ]]; then drop_ufw_rules "xa-edge-$port" || ok=1; fi
+    if [[ -f $tmp/keys-previous ]]; then
+        install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys-previous" "$TUNNEL_KEYS" || ok=1
+        sync_relay_peers || ok=1
+    elif [[ -f $tmp/keys ]]; then
+        rm -f -- "$TUNNEL_KEYS" || ok=1
+        sync_relay_peers || ok=1
+    fi
     return "$ok"
 }
 
 edit_edge() {
-    local action=$1 port name host target mode prior existing_port changed=0
+    local action=$1 kind=${2:-tcp} port name host target mode prior existing_port changed=0 peer= key=
     require_packages iproute2
     if [[ $action == add ]]; then
         ask 'Публичный TCP-порт (например, 443): ' edge_port_ok
@@ -236,8 +343,18 @@ edit_edge() {
     ask 'Домен SNI (или - для маршрута по умолчанию): ' route_ok; name=$value
     existing_port=$(awk -v port="$port" '$1==port {print; exit}' <<< "$routes")
     prior=$(awk -v port="$port" -v name="$name" '$1==port && $2==name {print; exit}' <<< "$routes")
-    if [[ $action == add ]]; then
-        echo 'Режимы: proxy — PROXY v2, tcp — обычный TCP, https — подписка с сертификатом.'
+    if [[ $action == add && $kind == ssh ]]; then
+        if [[ -n $prior ]]; then
+            echo 'Маршрут с этим портом и SNI уже есть. Удалите его перед заменой.'
+            return 0
+        fi
+        mode=ssh host=127.0.0.1
+        ask 'Порт туннеля на 127.0.0.1 этого сервера (например, 20443): ' tunnel_port_ok; target=$value
+        ask 'IPv4 иностранного сервера: ' ip_ok; peer=$value
+        ask 'Открытый ключ иностранного сервера (строка ssh-ed25519 ...): ' pubkey_ok raw
+        key=$(awk '{print $1, $2}' <<< "$value")
+    elif [[ $action == add ]]; then
+        echo 'Режимы: proxy — PROXY v2 (нужен для relay.sh receive), tcp — обычный TCP, https — подписка с сертификатом.'
         ask 'Режим [proxy/tcp/https]: ' edge_mode_ok
         mode=$value
         if [[ $mode == https ]]; then
@@ -254,6 +371,8 @@ edit_edge() {
     elif [[ -z $prior ]]; then
         echo 'Такого маршрута нет.'
         return
+    else
+        read -r _ _ host target mode <<< "$prior"
     fi
 
     require_packages haproxy ufw ca-certificates
@@ -281,6 +400,7 @@ edit_edge() {
     enable_ufw
     rollback=(rollback_edge "$port" "$existing_port")
     if [[ $action == add ]]; then allow_port "$port/tcp" "xa-edge-$port"; fi
+    if [[ $mode == ssh ]]; then tunnel_key "$action" "$target" "$peer" "$key"; fi
     if ! cmp -s "$tmp/next" "$cfg"; then
         mv -f -- "$tmp/next" "$cfg"
         changed=1
@@ -291,12 +411,23 @@ edit_edge() {
         systemctl reload-or-restart haproxy
     fi
     if [[ $action == add ]]; then
-        [[ -n $(listener "$port") ]] || die "HAProxy не открыл TCP $port."
+        wait_listener "$port" || die "HAProxy не открыл TCP $port."
     elif ! awk -v port="$port" '$1==port {found=1} END {exit !found}' "$tmp/routes"; then
         drop_ufw_rules "xa-edge-$port"
     fi
+    if [[ $mode == ssh ]]; then sync_relay_peers; fi
+    if [[ $action == delete && $mode == https ]]; then drop_edge_cert "$name"; fi
     rollback=()
+    if [[ $action == add && $mode == ssh ]]; then
+        local hostkey
+        hostkey=$(awk '{print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub) || die 'Не найден ключ ed25519 сервера SSH.'
+        printf '\nНа иностранном сервере в relay.sh receive → ssh укажите:\n'
+        printf '  SSH-порт этого сервера: %s\n  порт туннеля: %s\n  ключ этого сервера: %s\n' \
+            "$(ssh_ports | head -n 1)" "$target" "$hostkey"
+    fi
 }
+
+edit_edge_ssh() { edit_edge "$1" ssh; }
 
 udp_route_rule() {
     ufw route allow proto udp from any to "$1" port "$2" comment "xa-edge-udp-${1//./-}-$2"
@@ -390,7 +521,7 @@ EOF
 }
 
 receive_status() {
-    local file port ip kind status empty=1
+    local file port ip kind status tag target host ssh_port empty=1
     printf '\nПриёмы: протокол, порт, IPv4 VPS-прокидчика, назначение\n'
     for file in "$stream"/xa-receive-*.conf "$stream"/timeweb.conf; do
         [[ -f $file ]] || continue
@@ -403,10 +534,20 @@ receive_status() {
     for file in "$NFT_RELAY"/receive-udp-*.nft; do
         [[ -f $file ]] || continue
         empty=0
-        read -r _ _ port ip < "$file"
+        read -r _ tag port ip target < "$file"
+        # An old receive closes the inbound's own port to everyone but the relay.
+        [[ $tag == xa-receive-udp ]] || target=$port
         status='не слушает'
-        [[ -z $(ss -Hlun "sport = :$port") ]] || status='слушает'
-        printf '  UDP %s  ←  %s  →  локальный инбаунд (%s)\n' "$port" "$ip" "$status"
+        [[ -z $(ss -Hlun "sport = :$target") ]] || status='слушает'
+        printf '  UDP %s  ←  %s  →  инбаунд UDP %s (%s)\n' "$port" "$ip" "$target" "$status"
+    done
+    for file in /etc/systemd/system/xa-tunnel-*.service; do
+        [[ -f $file ]] || continue
+        empty=0
+        read -r _ _ host ssh_port port kind < "$file"
+        status='не подключён'
+        if tunnel_connected "${file##*/}" "$ssh_port"; then status='подключён'; fi
+        printf '  SSH %s:%s, туннель 127.0.0.1:%s  →  %s (%s)\n' "$host" "$ssh_port" "$port" "$kind" "$status"
     done
     if (( empty )); then echo '  Список пуст.'; fi
 }
@@ -444,13 +585,13 @@ rollback_receive() {
     local proto=$1 port=$2 ip=$3 file=$4 nft_file=$5 ok=0
     if [[ -f $tmp/nft-previous ]]; then
         mv -f -- "$tmp/nft-previous" "$nft_file" || ok=1
-        allow_port "$port/$proto" "xa-receive-$proto-$port" || ok=1
     else
-        if [[ -f $tmp/previous ]]; then receive_rule "$port" "$ip" || ok=1; fi
-        drop_ufw_rules "xa-receive-$proto-$port" || ok=1
+        if [[ $proto == tcp && -f $tmp/previous ]]; then receive_rule "$port" "$ip" || ok=1; fi
         rm -f -- "$nft_file" || ok=1
     fi
     apply_relay_nft || ok=1
+    sync_receive_ufw || ok=1
+    sync_relay_peers || ok=1
     if [[ $proto == tcp ]]; then
         if [[ -f $tmp/previous ]]; then
             mv -f -- "$tmp/previous" "$file" || ok=1
@@ -473,23 +614,24 @@ receive_prepare() {
     rollback=(rollback_receive "$proto" "$port" "$ip" "$file" "$nft_file")
 }
 
-add_receive_firewall() {
-    local proto=$1 port=$2 ip=$3 nft_file=$4
-    receive_nft_rule "$proto" "$port" "$ip" "$tmp/nft-next"
+# Install $tmp/nft-next as the receive's nft file, then bring UFW and the ban exclusions in line.
+commit_receive_nft() {
+    local nft_file=$1
     if ! cmp -s "$tmp/nft-next" "$nft_file" || ! systemctl is-active --quiet "$NFT_RELAY_UNIT"; then
         mv -f -- "$tmp/nft-next" "$nft_file"
         apply_relay_nft
     fi
-    allow_port "$port/$proto" "xa-receive-$proto-$port"
-    if [[ $proto == tcp ]]; then drop_ufw_rules "xa-receive-$port-(allow|deny)"; fi
+    sync_receive_ufw
+    sync_relay_peers
 }
 
 delete_receive_firewall() {
     local proto=$1 port=$2 nft_file=$3
-    drop_ufw_rules "xa-receive-$proto-$port"
-    if [[ $proto == tcp ]]; then drop_ufw_rules "xa-receive-$port-(allow|deny)"; fi
     rm -f -- "$nft_file"
     apply_relay_nft
+    sync_receive_ufw
+    if [[ $proto == tcp ]]; then drop_ufw_rules "xa-receive-$port-(allow|deny)"; fi
+    sync_relay_peers
 }
 
 edit_receive() {
@@ -530,7 +672,9 @@ edit_receive() {
 
     receive_prepare tcp "$port" "$ip" "$file"
     if [[ $action == add ]]; then
-        add_receive_firewall tcp "$port" "$ip" "$nft_file"
+        receive_nft_rule tcp "$port" "$ip" "$tmp/nft-next"
+        commit_receive_nft "$nft_file"
+        drop_ufw_rules "xa-receive-$port-(allow|deny)"
         if [[ ! -f $file ]]; then
             cat > "$tmp/next" <<EOF
 # xa-receive $port $ip $kind
@@ -551,11 +695,7 @@ EOF
     fi
     systemctl reload nginx
     if [[ $action == add ]]; then
-        for _ in {1..25}; do
-            [[ -z $(listener "$port") ]] || break
-            sleep .2
-        done
-        [[ -n $(listener "$port") ]] || die "Nginx не открыл TCP $port."
+        wait_listener "$port" || die "Nginx не открыл TCP $port."
     else
         delete_receive_firewall tcp "$port" "$nft_file"
     fi
@@ -565,37 +705,141 @@ EOF
 udp_receive_port_ok() {
     port_ok "$1" && ss -Hlun "sport = :$1" | awk '$4 !~ /^(127\.|\[::1\]:)/ {ok=1} END {exit !ok}'
 }
+udp_free_port_ok() {
+    port_ok "$1" && ! ssh_ports | grep -Fx "$1" >/dev/null &&
+        { [[ -f $NFT_RELAY/receive-udp-$1.nft ]] || [[ -z $(ss -Hlun "sport = :$1") ]]; }
+}
 
+# The relay sends to its own UDP port here, redirected to the inbound: direct clients keep the
+# inbound port, and nothing but the relay reaches the receive port.
 edit_receive_udp() {
-    local action=$1 port ip prior= nft_file
+    local action=$1 port ip target nft_file tag= prior_ip= prior_target=
     if [[ $action == add ]]; then
-        ask 'UDP-порт уже запущенного инбаунда: ' udp_receive_port_ok
+        ask 'UDP-порт приёма (свободный, на него шлёт прокидчик): ' udp_free_port_ok
     else
         ask 'UDP-порт приёма: ' port_ok
     fi
     port=$value
     if [[ -f $NFT_RELAY/receive-udp-$port.nft ]]; then
-        read -r _ _ _ prior < "$NFT_RELAY/receive-udp-$port.nft"
+        read -r _ tag _ prior_ip prior_target < "$NFT_RELAY/receive-udp-$port.nft"
     elif [[ $action == delete ]]; then
         echo 'Такого UDP-приёма нет.'
         return
     fi
     if [[ $action == add ]]; then
+        ask 'UDP-порт инбаунда Hysteria 2: ' udp_receive_port_ok; target=$value
         ask 'Публичный IPv4 сервера прокида: ' ip_ok; ip=$value
-        if [[ -n $prior && $ip != "$prior" ]]; then
+        if [[ -n $tag && "$tag $prior_ip $prior_target" != "xa-receive-udp $ip $target" ]]; then
             echo 'На этом UDP-порту уже есть приём. Удалите его перед заменой.'
             return 0
         fi
     else
-        ip=$prior
+        ip=$prior_ip
     fi
     receive_prepare udp "$port" "$ip"
     if [[ $action == add ]]; then
-        add_receive_firewall udp "$port" "$ip" "$nft_file"
+        receive_udp_nft_rule "$port" "$ip" "$target" "$tmp/nft-next"
+        commit_receive_nft "$nft_file"
     else
         delete_receive_firewall udp "$port" "$nft_file"
     fi
     rollback=()
+}
+
+tunnel_connected() {
+    local pid
+    pid=$(systemctl show -P MainPID "$1")
+    [[ $pid != 0 ]] && ss -Htnp state established "( dport = :$2 )" | grep -F "pid=$pid," >/dev/null
+}
+
+# Up means the session survived 3 s after login: ExitOnForwardFailure ends it on a refused -R.
+tunnel_wait() {
+    local unit=$1 ssh_port=$2 seen=0
+    for _ in {1..40}; do
+        sleep .5
+        [[ $(systemctl show -P NRestarts "$unit") == 0 ]] && systemctl is-active --quiet "$unit" || return 1
+        if tunnel_connected "$unit" "$ssh_port"; then
+            seen=$((seen + 1))
+            (( seen < 6 )) || return 0
+        else
+            seen=0
+        fi
+    done
+    return 1
+}
+
+rollback_tunnel() {
+    systemctl disable --now "$1" || true
+    rm -f -- "$2" "$3"
+    systemctl daemon-reload
+}
+
+# The foreign node dials the Russian node over SSH and opens -R there; HAProxy on the Russian
+# node sends clients with PROXY v2 into it, so nothing ever connects to this server.
+edit_receive_ssh() {
+    local action=$1 host port ssh_port kind target unit file known key
+    ask 'Адрес российского сервера (IPv4 или домен): ' host_ok; host=$value
+    ask 'Порт туннеля на российском сервере: ' port_ok; port=$value
+    unit=xa-tunnel-${host//[^a-z0-9]/-}-$port.service
+    file=/etc/systemd/system/$unit
+    known=$TUNNEL_DIR/known_hosts-${unit%.service}
+    if [[ $action == delete ]]; then
+        if [[ ! -f $file ]]; then echo 'Такого туннеля нет.'; return; fi
+        systemctl disable --now "$unit"
+        rm -f -- "$file" "$known"
+        systemctl daemon-reload
+        return
+    fi
+    if [[ -f $file ]]; then
+        echo 'Такой туннель уже есть. Удалите его перед заменой.'
+        return 0
+    fi
+    ask 'SSH-порт российского сервера: ' port_ok; ssh_port=$value
+    ask 'Назначение [reality/https]: ' receive_mode_ok; kind=$value
+    case $kind in
+        reality) target=8443 ;;
+        https) target=7443 ;;
+    esac
+    [[ $(listener "$target") == *"127.0.0.1:$target "* ]] || die "Служба на 127.0.0.1:$target не слушает."
+    require_packages openssh-client
+    install -d -m 0700 "$TUNNEL_DIR"
+    if [[ ! -f $TUNNEL_DIR/id_ed25519 ]]; then
+        ssh-keygen -q -t ed25519 -N '' -C "xa-tunnel@$(hostname)" -f "$TUNNEL_DIR/id_ed25519"
+    fi
+    printf '\nОткрытый ключ этого сервера (вставьте его на российском сервере в relay.sh edge → ssh):\n%s\n\n' \
+        "$(cat "$TUNNEL_DIR/id_ed25519.pub")"
+    ask 'Ключ российского сервера (строка ssh-ed25519 ..., которую показал relay.sh edge): ' pubkey_ok raw
+    key=$(awk '{print $1, $2}' <<< "$value")
+    rollback=(rollback_tunnel "$unit" "$file" "$known")
+    if [[ $ssh_port == 22 ]]; then
+        printf '%s %s\n' "$host" "$key" > "$known"
+    else
+        printf '[%s]:%s %s\n' "$host" "$ssh_port" "$key" > "$known"
+    fi
+    cat > "$file" <<EOF
+# xa-tunnel $host $ssh_port $port $kind
+[Unit]
+Description=3x-ui-auto reverse tunnel to $host:$port
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/ssh -4 -NT -F none -i $TUNNEL_DIR/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -p $ssh_port -R $port:127.0.0.1:$target $TUNNEL_USER@$host
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$unit"
+    if ! tunnel_wait "$unit" "$ssh_port"; then
+        journalctl -u "$unit" -n 15 --no-pager >&2 || true
+        die 'Туннель не подключился. Проверьте маршрут ssh на российском сервере, ключи и доступ к его SSH.'
+    fi
+    rollback=()
+    echo 'Туннель подключён.'
 }
 
 if [[ $role == receive ]]; then
@@ -613,8 +857,8 @@ while true; do
         1|2)
             action=add
             [[ $value == 1 ]] || action=delete
-            ask 'Протокол [tcp/udp]: ' proto_ok
-            if [[ $value == tcp ]]; then "edit_$role" "$action"; else "edit_${role}_udp" "$action"; fi
+            ask 'Протокол [tcp/udp/ssh]: ' proto_ok
+            if [[ $value == tcp ]]; then "edit_$role" "$action"; else "edit_${role}_$value" "$action"; fi
             ;;
         0) break ;;
     esac

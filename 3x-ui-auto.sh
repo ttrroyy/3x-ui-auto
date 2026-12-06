@@ -2398,6 +2398,9 @@ if [[ -n "$TORRENT_ACTION" ]]; then
     run_torrent "-$TORRENT_ACTION" || exit $?
     if [[ "$TORRENT_ACTION" == uninstall ]]; then
         rm -f -- "$STATE_DIR/torrent-installed" || exit 1
+    elif [[ "$TORRENT_ACTION" == install && -d "$STATE_DIR" ]]; then
+        # The panel uninstall removes the filter only when this marker exists.
+        touch "$STATE_DIR/torrent-installed" || exit 1
     fi
     exit 0
 fi
