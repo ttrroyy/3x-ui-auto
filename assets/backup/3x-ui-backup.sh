@@ -28,17 +28,11 @@ SYSTEMD_UNITS=(
     x-ui.service xa-clash-sub.service AdGuardHome.service
     xa-apply-qdisc.service xa-qdisc-sync.service xa-qdisc-sync.path
     xa-log-policy.service xa-log-policy.timer xa-geo-update.service xa-geo-update.timer
-    3x-ui-auto-firewall.service 3x-ui-auto-relay-nft.service 3x-ui-guard.service 3x-ui-guard-dpi.service 3x-ui-guard-tick.service 3x-ui-guard-tick.timer
+    3x-ui-auto-firewall.service 3x-ui-guard.service 3x-ui-guard-dpi.service 3x-ui-guard-tick.service 3x-ui-guard-tick.timer
 )
 # Services whose enabled/active state is recorded and replayed, in start order.
 SERVICES=(3x-ui-auto-firewall x-ui nginx xa-clash-sub AdGuardHome fail2ban xa-apply-qdisc xa-qdisc-sync.path xa-log-policy.timer xa-geo-update.timer
           3x-ui-guard 3x-ui-guard-dpi 3x-ui-guard-tick.timer)
-# Reverse tunnels made by relay.sh receive → ssh.
-for path in /etc/systemd/system/xa-tunnel-*.service; do
-    [[ -f "$path" ]] || continue
-    SYSTEMD_UNITS+=("${path##*/}")
-    SERVICES+=("${path##*/}")
-done
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -262,7 +256,7 @@ cmd_restore() {
         install -d -m 0755 /var/log/x-ui
         touch /var/log/x-ui/{3xipl,3xipl-banned}.log
     fi
-    for path in "${SERVICES[@]}" $(awk '$1 ~ /^xa-tunnel-[a-z0-9-]+\.service$/ {print $1}' "${staging}/services-state"); do
+    for path in "${SERVICES[@]}"; do
         restore_unit_state "$path" "$staging"
     done
     if systemctl is-active --quiet 3x-ui-guard-tick.timer; then

@@ -13,8 +13,6 @@ SELF=$LIB/guard.sh
 CONF_DIR=/etc/3x-ui-auto
 SOURCES=$CONF_DIR/guard-sources.list
 ALLOW=$CONF_DIR/guard-allow.cidr
-# Relay peers written by relay.sh, excluded like ALLOW.
-PEERS=$CONF_DIR/relay-peers.cidr
 STATE=/var/lib/3x-ui-auto/guard
 LOG=/var/log/3x-ui-guard.log
 TABLE=xa_guard
@@ -49,12 +47,12 @@ url_key() { printf '%s' "$1" | sha1sum | cut -c1-16; }
 # merge_lists WORK STATE OUT KEY...: accept fresh downloads from WORK into STATE (per source,
 # keeping the last good copy on garbage or a >50% shrink), then write the union of STATE to OUT.
 merge_lists() {
-    python3 -I - "$ALLOW" "$PEERS" "$@" <<'PY'
+    python3 -I - "$ALLOW" "$@" <<'PY'
 import ipaddress, sys
 from pathlib import Path
 
-allow, peers, work, state, out = map(Path, sys.argv[1:6])
-keys = sys.argv[6:]
+allow, work, state, out = map(Path, sys.argv[1:5])
+keys = sys.argv[5:]
 
 def parse(path, exclusions=False):
     nets = set()
@@ -94,7 +92,7 @@ for key in keys:
             nets[n.version].add(n)
 if not any(nets.values()):
     raise SystemExit('no usable scanner networks in downloads or cache')
-exclusions = [n for path in (allow, peers) if path.exists() for n in parse(path, exclusions=True)]
+exclusions = parse(allow, exclusions=True) if allow.exists() else ()
 for exclusion in exclusions:
     version = exclusion.version
     nets[version] = {remaining for net in nets[version] for remaining in (

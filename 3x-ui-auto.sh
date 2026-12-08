@@ -347,11 +347,12 @@ print(p.hostname); print(ip); print(raw)
 PY
 }
 
+XRAY_DNS_OPTIONS=('Оставить по умолчанию' 'DoH Cloudflare' 'DoH Google' 'DoH Quad9' 'Использовать self-hosted DoH' 'Свой DoH')
+
 choose_xray_dns() {
     local resolved
     while true; do
-        ask_choice DNS_CHOICE 'Настройка DNS в X-UI:' 'Оставить по умолчанию' 'DoH Cloudflare' 'DoH Google' \
-            'DoH Quad9' 'Использовать self-hosted DoH' 'Свой DoH' || return 1
+        ask_choice DNS_CHOICE 'Настройка DNS в X-UI:' "${XRAY_DNS_OPTIONS[@]}" || return 1
         if [[ "$DNS_CHOICE" == 5 && "$DEPLOY_AGH" != 1 ]]; then
             choose_adguard || return 1
             [[ "$DEPLOY_AGH" == 1 ]] || continue
@@ -413,6 +414,35 @@ choose_guard() {
 
 choose_torrent() {
     ask_choice DEPLOY_TORRENT 'Установить серверную блокировку BitTorrent?' 'Да' 'Нет'
+}
+
+choose_install_options() {
+    local answer dns
+    while true; do
+        hy2_port= CUSTOM_DOH_URL= CUSTOM_DOH_HOST= CUSTOM_DOH_IP=
+        choose_adguard || return 1
+        choose_xray_dns || return 1
+        choose_hy2 || return 1
+        choose_guard || return 1
+        choose_torrent || return 1
+
+        dns=${XRAY_DNS_OPTIONS[DNS_CHOICE-1]}
+        if [[ $DNS_CHOICE == 6 ]]; then dns=$CUSTOM_DOH_URL; fi
+        echo
+        msg_inf 'Выбрано для установки'
+        printf '  Панель 3x-ui, nginx и TLS для %s\n' "$domain"
+        printf '  DNS для Xray: %s\n' "$dns"
+        if [[ $DEPLOY_AGH == 1 ]]; then echo '  AdGuard Home: установить'; else echo '  AdGuard Home: пропустить'; fi
+        if [[ $DEPLOY_HY2 == 1 ]]; then
+            printf '  Hysteria 2: установить (UDP %s)\n' "$hy2_port"
+        else
+            echo '  Hysteria 2: пропустить'
+        fi
+        if [[ $DEPLOY_GUARD == 1 ]]; then echo '  Блокировка подсетей сканеров: установить'; else echo '  Блокировка подсетей сканеров: пропустить'; fi
+        if [[ $DEPLOY_TORRENT == 1 ]]; then echo '  Блокировка BitTorrent: установить'; else echo '  Блокировка BitTorrent: пропустить'; fi
+        ask_choice answer 'Установить выбранные компоненты?' 'Продолжить' 'Выбрать заново' || return 1
+        [[ $answer == 1 ]] && return 0
+    done
 }
 
 # ─── Preserve state for a reversible full uninstall ──────────────────────────
@@ -874,7 +904,6 @@ configure_nginx() {
 map_hash_bucket_size 512;
 map \$ssl_preread_server_name \$sni_name {
     hostnames;
-    include /etc/nginx/xa-relay-sni.d/*.conf;
     ${domain}    xray;
     default      xray;
 }
@@ -1069,7 +1098,7 @@ EOF
     ln -sf "/etc/nginx/sites-available/${domain}" /etc/nginx/sites-enabled/
     ln -sf /etc/nginx/sites-available/80.conf /etc/nginx/sites-enabled/
     nginx -t || { msg_err "nginx config check failed!"; return 1; }
-    relay_panel_443 attach-panel-443 || return 1
+    systemctl start nginx || return 1
 }
 
 # ─── Clash / Mihomo subscription ─────────────────────────────────────────────
@@ -1959,22 +1988,6 @@ run_script() (
     bash "$script" "$@"
 )
 
-relay_panel_443() {
-    local action=$1 relay
-    if ! grep -q '^# xa-route 443 ' /etc/haproxy/haproxy.cfg 2>/dev/null; then
-        if [[ $action == attach-panel-443 ]]; then systemctl start nginx; fi
-        return
-    fi
-    if [[ $action == release-panel-443 ]] &&
-       ! grep -qx '# xa-nginx-443' /etc/haproxy/haproxy.cfg; then return 0; fi
-    relay="$(dirname -- "$0")/relay.sh"
-    if [[ -f $relay ]]; then
-        bash "$relay" "$action"
-    else
-        run_script "${GITHUB_RAW}/relay.sh" "$action"
-    fi
-}
-
 run_guard() {
     if [[ "$1" != -install && -x "$GUARD_SELF" ]]; then
         bash "$GUARD_SELF" "$1" y
@@ -2289,7 +2302,6 @@ uninstall_xui() {
     run_log_policy remove || true
     cleanup_cover_site || return 1
     systemctl stop x-ui nginx xa-clash-sub xa-apply-qdisc xa-qdisc-sync.path 2>/dev/null || true
-    relay_panel_443 release-panel-443 || return 1
     if [[ -f "$dir/guard-installed" && ( -e "$GUARD_SELF" || -d /var/lib/3x-ui-auto/guard ) ]]; then
         msg_inf "Удаляю защиту от сканеров..."
         if [[ -x "$GUARD_SELF" ]]; then
@@ -2375,18 +2387,14 @@ confirm_reinstall() {
 
 # ─── Main ────────────────────────────────────────────────────────────────────
 main() {
-    local step
+    local step reinstall_certs=
     choose_domain || return 1
-    if [[ -f /etc/haproxy/haproxy.cfg ]] &&
-       ! awk -v domain="$domain" '$1=="#" && $2=="xa-route" && $3==443 && $4==domain {exit 1}' /etc/haproxy/haproxy.cfg; then
-        msg_err "Выберите для панели другой домен. SNI $domain уже используется прокидом на TCP 443."
-        return 1
+    choose_install_options || return 1
+    if existing_install_detected; then
+        reinstall_certs=$(cat "$STATE_DIR/new-certificate" 2>/dev/null)
+        remove_panel reinstall || return 1
+        msg_ok 'Предыдущая установка удалена.'
     fi
-    choose_adguard || return 1
-    choose_xray_dns || return 1
-    choose_hy2 || return 1
-    choose_guard || return 1
-    choose_torrent || return 1
 
     save_preinstall_state || return 1
     if [[ -n "${reinstall_certs:-}" ]]; then
@@ -2455,7 +2463,6 @@ if [[ "$ADGUARD_ONLY" == y || "$ADGUARD_UNINSTALL" == y ]]; then
     exit 0
 fi
 
-reinstall_certs=
 if existing_install_detected; then
     [[ -f "$STATE_DIR/owned-by-3x-ui-auto" ]] || {
         msg_err 'Найдена панель, установленная другим способом. Скрипт не будет её удалять.'
@@ -2465,9 +2472,6 @@ if existing_install_detected; then
         msg_inf "Повторная установка отменена. Панель не изменена."
         exit 0
     fi
-    reinstall_certs=$(cat "$STATE_DIR/new-certificate" 2>/dev/null)
-    remove_panel reinstall || exit 1
-    msg_ok 'Предыдущая установка удалена.'
 fi
 
 if ! main; then
