@@ -35,8 +35,7 @@ origin_ok() { [[ $1 != "$name" ]] && domain_ok "$1"; }
 receive_mode_ok() {
     case $1 in
         1|reality) value=reality ;;
-        2|https|xhttp) value=https ;;
-        3|forward) value=forward ;;
+        2|3|forward) value=forward ;;
         *) return 1 ;;
     esac
 }
@@ -813,26 +812,22 @@ panel_installed() { [[ -f $stream/stream.conf && -f /etc/x-ui/x-ui.db ]]; }
 
 receive_label() {
     case $1 in
-        reality) printf 'общий вход VLESS (REALITY и XHTTP)' ;;
-        https) printf 'VLESS XHTTP + TLS (nginx HTTPS)' ;;
+        reality) printf 'общий вход (REALITY и XHTTP)' ;;
+        https) printf 'HTTPS-приём через nginx' ;;
         forward) printf 'следующий VPS %s:%s' "$2" "$3" ;;
         *) printf '%s' "$1" ;;
     esac
 }
 
 choose_receive_target() {
-    printf '\n1) Общий вход VLESS на этом VPS (REALITY и XHTTP)\n2) VLESS XHTTP + TLS на этом VPS (напрямую в nginx)\n3) Переслать на следующий VPS или во внутренний SSH-туннель\n'
-    ask 'Назначение [1–3]: ' receive_mode_ok; kind=$value
+    printf '\n1) Общий вход на этом VPS (REALITY и XHTTP)\n2) Переслать на следующий VPS или во внутренний SSH-туннель\n'
+    ask 'Назначение [1–2]: ' receive_mode_ok; kind=$value
     if [[ $kind == forward ]]; then
         ask 'IPv4 или домен следующего VPS: ' host_ok; target_host=$value
         ask 'TCP-порт приёма следующего VPS: ' port_ok; target=$value
     else
         panel_installed || die 'Для локального инбаунда требуется установка 3x-ui-auto. Для промежуточного VPS выберите пересылку.'
-        target_host=127.0.0.1
-        case $kind in
-            reality) target=8443 ;;
-            https) target=7443 ;;
-        esac
+        target_host=127.0.0.1 target=8443
         [[ $(listener "$target") == *"$target_host:$target "* ]] || die "Служба на $target_host:$target не слушает."
     fi
 }
