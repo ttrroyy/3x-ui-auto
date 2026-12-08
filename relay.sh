@@ -22,10 +22,35 @@ domain_ok() {
 }
 route_ok() { [[ $1 == '-' ]] || domain_ok "$1"; }
 host_ok() { ip_ok "$1" || domain_ok "$1"; }
-edge_mode_ok() { [[ $1 == proxy || $1 == tcp || ( $1 == https && $name != '-' ) ]]; }
+edge_mode_ok() {
+    case $1 in
+        1|proxy) value=proxy ;;
+        2|tcp) value=tcp ;;
+        3|https) [[ $name != '-' && ( $port != 443 || $shared_443 == 0 ) ]] || return 1; value=https ;;
+        *) return 1 ;;
+    esac
+}
+shared_sni_ok() { domain_ok "$1" && [[ $1 != "$panel_sni" ]]; }
 origin_ok() { [[ $1 != "$name" ]] && domain_ok "$1"; }
-receive_mode_ok() { [[ $1 == reality || $1 == https ]]; }
-proto_ok() { [[ $1 == tcp || $1 == udp || $1 == ssh ]]; }
+receive_mode_ok() {
+    case $1 in
+        1|reality) value=reality ;;
+        2|https|xhttp) value=https ;;
+        3|forward) value=forward ;;
+        *) return 1 ;;
+    esac
+}
+proto_ok() {
+    case $1 in
+        1|tcp) value=tcp ;;
+        2|udp) value=udp ;;
+        3|ssh) value=ssh ;;
+        *) return 1 ;;
+    esac
+}
+ssh_port_ok() { value=${1:-22}; port_ok "$value"; }
+edge_ssh_add_port_ok() { [[ $1 == 0 ]] || edge_port_ok "$1"; }
+edge_ssh_delete_port_ok() { [[ $1 == 0 ]] || port_ok "$1"; }
 receive_port_ok() {
     port_ok "$1" && [[ $1 != 80 && $1 != 443 && $1 != 7443 && $1 != 8443 ]] &&
         ! ssh_ports | grep -Fx "$1" >/dev/null || return 1
@@ -34,13 +59,25 @@ receive_port_ok() {
 
 [[ $EUID == 0 ]] || die 'Запустите скрипт от root.'
 role=${1:-}
-[[ $role == edge || $role == receive ]] || die "Использование: bash $0 edge|receive"
+if [[ -z $role ]]; then
+    printf '\n1) Настроить прокиды\n2) Настроить приёмы\n3) Показать все маршруты и туннели\n'
+    read -rp 'Выбор [1–3]: ' role
+    case $role in 1) role=edge ;; 2) role=receive ;; 3) role=status ;; esac
+fi
+case $role in
+    edge|receive|status|ssh-key|attach-panel-443|release-panel-443) ;;
+    *) die "Использование: bash $0 [edge|receive|status|ssh-key]" ;;
+esac
 exec 9>/run/3x-ui-auto-relay.lock
 flock -n 9 || die 'Настройка прокидов уже запущена.'
 
 cfg=/etc/haproxy/haproxy.cfg
 cert_dir=/etc/haproxy/xa-relay-certs
 stream=/etc/nginx/stream-enabled
+edge_socket=/run/xa-relay-443.sock
+edge_sni_dir=/etc/nginx/xa-relay-sni.d
+edge_sni_map=$edge_sni_dir/haproxy-443.conf
+shared_443=0
 TUNNEL_USER=xa-tunnel
 TUNNEL_DIR=/etc/3x-ui-auto/tunnel
 SSHD_TUNNEL=/etc/ssh/sshd_config.d/90-3x-ui-auto-tunnel.conf
@@ -81,6 +118,9 @@ require_packages() {
             procps) binary=sysctl ;;
             ca-certificates) binary=update-ca-certificates ;;
             openssh-client) binary=ssh ;;
+            libnginx-mod-stream)
+                [[ -r /usr/lib/nginx/modules/ngx_stream_module.so ]] || packages+=("$package")
+                continue ;;
         esac
         command -v "$binary" >/dev/null || packages+=("$package")
     done
@@ -91,16 +131,34 @@ require_packages() {
 }
 
 listener() { ss -Hltn "sport = :$1"; }
+edge_listener() {
+    if [[ $1 == 443 && $shared_443 == 1 ]]; then
+        [[ -S $edge_socket ]] && systemctl is-active --quiet nginx
+    else
+        [[ -n $(listener "$1") ]]
+    fi
+}
 # A reload returns before the new worker binds its ports.
 wait_listener() {
     for _ in {1..25}; do
-        [[ -z $(listener "$1") ]] || return 0
+        edge_listener "$1" && return 0
         sleep .2
     done
     return 1
 }
+edge_panel_sni() {
+    awk '
+        $0 == "map $ssl_preread_server_name $sni_name {" { in_map=1; next }
+        in_map && $1 == "}" { exit }
+        in_map && NF == 2 && $2 == "xray;" && $1 != "default" { print tolower($1); exit }
+    ' "$stream/stream.conf"
+}
+
 edge_port_ok() {
-    port_ok "$1" && { [[ -z $(listener "$1") ]] || grep -q "^$1 " <<< "$routes"; }
+    port_ok "$1" || return 1
+    [[ -z $(listener "$1") ]] || grep -q "^$1 " <<< "$routes" ||
+        { [[ $1 == 443 && -f $stream/stream.conf && -n $(edge_panel_sni) ]] &&
+          ss -Hltnp 'sport = :443' | grep -q '"nginx"'; }
 }
 
 edge_routes() {
@@ -112,13 +170,15 @@ edge_routes() {
 }
 
 edge_status() {
-    local port name host target mode status file
+    local port name host target mode status file has_internal=0
     routes=$(edge_routes)
-    printf '\nПрокиды: протокол, публичный порт, SNI, назначение\n'
+    shared_443=0
+    if [[ -f $cfg ]] && grep -qx '# xa-nginx-443' "$cfg"; then shared_443=1; fi
+    printf '\nПРОКИДЫ И ВНУТРЕННИЕ SSH-ВХОДЫ\n'
     while read -r port name host target mode; do
         [[ -n $port ]] || continue
         status='не слушает'
-        if systemctl is-active --quiet haproxy && [[ -n $(listener "$port") ]]; then
+        if systemctl is-active --quiet haproxy && edge_listener "$port"; then
             status='слушает'
         fi
         if [[ $mode == ssh ]]; then
@@ -126,6 +186,14 @@ edge_status() {
         fi
         printf '  TCP %s  %s  →  %s:%s (%s; %s)\n' "$port" "$name" "$host" "$target" "$mode" "$status"
     done <<< "$routes"
+    while read -r port host _; do
+        [[ -n $port ]] || continue
+        if public_tunnel "$port"; then continue; fi
+        has_internal=1
+        status='туннель не подключён'
+        if [[ -n $(listener "$port") ]]; then status='туннель подключён'; fi
+        printf '  SSH от %s → 127.0.0.1:%s (внутренний вход для цепочки; %s)\n' "$host" "$port" "$status"
+    done < <(tunnel_list)
     for file in "$NFT_RELAY"/edge-udp-*.nft; do
         [[ -f $file ]] || continue
         read -r _ _ port host target < "$file"
@@ -133,13 +201,13 @@ edge_status() {
         systemctl is-active --quiet "$NFT_RELAY_UNIT" && status='активен'
         printf '  UDP %s  →  %s:%s (nftables; %s)\n' "$port" "$host" "$target" "$status"
     done
-    if [[ -z $routes ]] && ! compgen -G "$NFT_RELAY/edge-udp-*.nft" >/dev/null; then
+    if [[ -z $routes && $has_internal == 0 ]] && ! compgen -G "$NFT_RELAY/edge-udp-*.nft" >/dev/null; then
         echo '  Список пуст.'
     fi
 }
 
 build_edge() {
-    local port name host target mode route_port id=0 has_sni send
+    local port name host target mode route_port id=0 has_sni send bind
     awk '
         $0=="# BEGIN 3x-ui-auto relay" { managed=1; next }
         $0=="# END 3x-ui-auto relay" { managed=0; next }
@@ -149,7 +217,12 @@ build_edge() {
     echo '# BEGIN 3x-ui-auto relay'
     sed 's/^/# xa-route /' "$tmp/routes"
     for port in $(awk '{ print $1 }' "$tmp/routes" | sort -un); do
-        printf '\nfrontend xa_relay_%s\n    bind 0.0.0.0:%s\n    mode tcp\n    option tcplog\n    timeout client 5m\n' "$port" "$port"
+        bind=0.0.0.0:$port
+        if [[ $port == 443 && $shared_443 == 1 ]]; then
+            echo '# xa-nginx-443'
+            bind="$edge_socket mode 660 user root group www-data accept-proxy"
+        fi
+        printf '\nfrontend xa_relay_%s\n    bind %s\n    mode tcp\n    option tcplog\n    timeout client 5m\n' "$port" "$bind"
         has_sni=$(awk -v port="$port" '$1==port && $2!="-" {print $2; exit}' "$tmp/routes")
         if [[ -n $has_sni ]]; then
             printf '    tcp-request inspect-delay 5s\n    tcp-request content accept if { req.ssl_hello_type 1 }\n'
@@ -231,9 +304,13 @@ HOOK
     systemctl enable --now certbot.timer
 }
 
+public_tunnel() {
+    awk -v port="$1" '$5=="ssh" && $4==port {found=1} END {exit !found}' <<< "$routes"
+}
+
 tunnel_port_ok() {
-    port_ok "$1" && [[ -z $(listener "$1") ]] &&
-        ! awk -v port="$1" '$3=="127.0.0.1" && $4==port {found=1} END {exit !found}' <<< "$routes"
+    port_ok "$1" && [[ -z $(listener "$1") ]] && ! public_tunnel "$1" &&
+        ! tunnel_list | awk -v port="$1" '$1==port {found=1} END {exit !found}'
 }
 pubkey_ok() {
     [[ $1 =~ ^ssh-ed25519\ AAAA[A-Za-z0-9+/]+=*(\ .*)?$ ]] && ssh-keygen -l -f - <<< "$1" >/dev/null 2>&1
@@ -317,38 +394,135 @@ drop_edge_cert() {
     fi
 }
 
+prepare_edge_nginx() {
+    local include="    include $edge_sni_dir/*.conf;" default=xray add_include=1
+    cp -p -- "$stream/stream.conf" "$tmp/nginx-previous"
+    if [[ -f $edge_sni_map ]]; then cp -p -- "$edge_sni_map" "$tmp/sni-previous"; fi
+    cp -p -- "$tmp/nginx-previous" "$tmp/nginx-next"
+    if grep -Fxq "$include" "$tmp/nginx-next"; then add_include=0; fi
+    if grep -q '^443 - ' "$tmp/routes"; then default=unix:$edge_socket; fi
+    awk -v sni_include="$include" -v add_include="$add_include" -v fallback="$default" '
+        $0 == "map $ssl_preread_server_name $sni_name {" {
+            in_map=1
+            print
+            if (add_include) print sni_include
+            next
+        }
+        in_map && $1 == "}" { in_map=0 }
+        in_map && $1 == "default" { printf "    default      %s;\n", fallback; next }
+        { print }
+    ' "$tmp/nginx-previous" > "$tmp/nginx-next"
+    awk -v socket="$edge_socket" '$1 == 443 && $2 != "-" { printf "%s unix:%s;\n", $2, socket }' "$tmp/routes" > "$tmp/sni-next"
+}
+
+apply_edge_nginx() {
+    install -d -m 0755 "$edge_sni_dir"
+    install -m 0644 "$tmp/sni-next" "$edge_sni_map"
+    mv -f -- "$tmp/nginx-next" "$stream/stream.conf"
+    nginx -T > "$tmp/nginx-check"
+    grep -Fxq "# configuration file $edge_sni_map:" "$tmp/nginx-check" || die 'Nginx не подключает таблицу SNI для прокидов.'
+    systemctl reload-or-restart nginx
+}
+
+rollback_tunnel_keys() {
+    local ok=0
+    [[ -f $tmp/keys ]] || return 0
+    if [[ -f $tmp/keys-previous ]]; then
+        install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys-previous" "$TUNNEL_KEYS" || ok=1
+    else
+        rm -f -- "$TUNNEL_KEYS" || ok=1
+    fi
+    if [[ -f $tmp/list-previous ]]; then
+        mv -f -- "$tmp/list-previous" "$TUNNEL_LIST" || ok=1
+    else
+        rm -f -- "$TUNNEL_LIST" || ok=1
+    fi
+    sync_relay_peers || ok=1
+    return "$ok"
+}
+
 rollback_edge() {
     local port=$1 existing_port=$2 ok=0
     mv -f -- "$tmp/previous" "$cfg" || ok=1
     systemctl reload-or-restart haproxy || ok=1
-    if [[ -z $existing_port ]]; then drop_ufw_rules "xa-edge-$port" || ok=1; fi
-    if [[ -f $tmp/keys ]]; then
-        if [[ -f $tmp/keys-previous ]]; then
-            install -m 0600 -o "$TUNNEL_USER" -g "$TUNNEL_USER" "$tmp/keys-previous" "$TUNNEL_KEYS" || ok=1
+    if [[ -f $tmp/nginx-previous ]]; then
+        mv -f -- "$tmp/nginx-previous" "$stream/stream.conf" || ok=1
+        if [[ -f $tmp/sni-previous ]]; then
+            mv -f -- "$tmp/sni-previous" "$edge_sni_map" || ok=1
         else
-            rm -f -- "$TUNNEL_KEYS" || ok=1
+            rm -f -- "$edge_sni_map" || ok=1
         fi
-        if [[ -f $tmp/list-previous ]]; then
-            mv -f -- "$tmp/list-previous" "$TUNNEL_LIST" || ok=1
-        else
-            rm -f -- "$TUNNEL_LIST" || ok=1
-        fi
-        sync_relay_peers || ok=1
+        if systemctl is-active --quiet nginx; then systemctl reload nginx || ok=1; fi
+    elif [[ -z $existing_port ]]; then
+        drop_ufw_rules "xa-edge-$port" || ok=1
     fi
+    rollback_tunnel_keys || ok=1
     return "$ok"
+}
+
+show_tunnel_details() {
+    local hostkey
+    hostkey=$(awk '{print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub) || die 'Не найден ключ ed25519 сервера SSH.'
+    printf '\nНа следующем VPS в relay.sh receive → SSH укажите:\n'
+    printf '  SSH-порт этого сервера: %s\n  порт туннеля: %s\n  ключ этого сервера: %s\n' \
+        "$(ssh_ports | head -n 1)" "$1" "$hostkey"
+}
+
+edit_internal_tunnel() {
+    local action=$1 target peer= key=
+    if [[ $action == add ]]; then
+        ask 'Внутренний порт обратного туннеля (например, 20443): ' tunnel_port_ok; target=$value
+        ask 'IPv4 следующего VPS: ' ip_ok; peer=$value
+        ask 'Открытый ключ следующего VPS (строка ssh-ed25519 ...): ' pubkey_ok raw
+        key=$(awk '{print $1, $2}' <<< "$value")
+    else
+        ask 'Внутренний порт обратного туннеля: ' port_ok; target=$value
+        if public_tunnel "$target" || ! tunnel_list | awk -v port="$target" '$1==port {found=1} END {exit !found}'; then
+            echo 'Внутренний туннель с этим портом не найден.'
+            return 0
+        fi
+    fi
+    tmp=$(mktemp -d)
+    rollback=(rollback_tunnel_keys)
+    tunnel_key "$action" "$target" "$peer" "$key"
+    sync_relay_peers
+    rollback=()
+    if [[ $action == add ]]; then show_tunnel_details "$target"; fi
 }
 
 edit_edge() {
     local action=$1 kind=${2:-tcp} port name host target mode prior existing_port changed=0 peer= key=
+    local panel_sni nginx_route=0
     require_packages iproute2
-    if [[ $action == add ]]; then
+    if [[ $kind == ssh ]]; then
+        if [[ $action == add ]]; then
+            ask 'Публичный TCP-порт (0 — внутренний туннель для цепочки): ' edge_ssh_add_port_ok
+        else
+            ask 'Публичный TCP-порт (0 — внутренний туннель): ' edge_ssh_delete_port_ok
+        fi
+        if [[ $value == 0 ]]; then edit_internal_tunnel "$action"; return; fi
+    elif [[ $action == add ]]; then
         ask 'Публичный TCP-порт (например, 443): ' edge_port_ok
     else
         ask 'Публичный TCP-порт: ' port_ok
     fi
     port=$value
-    ask 'Домен SNI (или - для маршрута по умолчанию): ' route_ok; name=$value
     existing_port=$(awk -v port="$port" '$1==port {print; exit}' <<< "$routes")
+    if [[ $port == 443 && $action == add && -z $existing_port && -n $(listener 443) ]]; then shared_443=1; fi
+    if [[ $port == 443 && $shared_443 == 1 ]]; then
+        panel_sni=$(edge_panel_sni)
+        domain_ok "$panel_sni" || die 'Не удалось определить SNI панели nginx.'
+        nginx_route=1
+        echo "Nginx остаётся на 443. Для прокида выберите SNI, отличный от $panel_sni."
+        if [[ $action == add ]]; then
+            ask 'Домен SNI получателя: ' shared_sni_ok
+        else
+            ask 'Домен SNI удаляемого прокида (или - для старого маршрута по умолчанию): ' route_ok
+        fi
+    else
+        ask 'Домен SNI (или - для маршрута по умолчанию): ' route_ok
+    fi
+    name=$value
     prior=$(awk -v port="$port" -v name="$name" '$1==port && $2==name {print; exit}' <<< "$routes")
     if [[ $action == add && $kind == ssh ]]; then
         if [[ -n $prior ]]; then
@@ -361,8 +535,13 @@ edit_edge() {
         ask 'Открытый ключ иностранного сервера (строка ssh-ed25519 ...): ' pubkey_ok raw
         key=$(awk '{print $1, $2}' <<< "$value")
     elif [[ $action == add ]]; then
-        echo 'Режимы: proxy — PROXY v2 (нужен для relay.sh receive), tcp — обычный TCP, https — подписка с сертификатом.'
-        ask 'Режим [proxy/tcp/https]: ' edge_mode_ok
+        printf '\n1) TCP с передачей IP клиента (для relay.sh receive)\n2) Обычный TCP\n'
+        if (( nginx_route )); then
+            ask 'Режим [1–2]: ' edge_mode_ok
+        else
+            if [[ $name != '-' ]]; then echo '3) HTTPS-подписка с сертификатом'; fi
+            ask 'Режим: ' edge_mode_ok
+        fi
         mode=$value
         if [[ $mode == https ]]; then
             ask 'Домен HTTPS-ориджина (должен отличаться от SNI): ' origin_ok
@@ -403,22 +582,28 @@ edit_edge() {
     haproxy -c -f "$tmp/next"
     chmod --reference="$cfg" "$tmp/next"
     chown --reference="$cfg" "$tmp/next"
-    allow_ssh
-    enable_ufw
+    if (( nginx_route )); then
+        prepare_edge_nginx
+    else
+        allow_ssh
+        enable_ufw
+    fi
     rollback=(rollback_edge "$port" "$existing_port")
-    if [[ $action == add ]]; then allow_port "$port/tcp" "xa-edge-$port"; fi
+    if [[ $action == add && $nginx_route == 0 ]]; then allow_port "$port/tcp" "xa-edge-$port"; fi
     if [[ $mode == ssh ]]; then tunnel_key "$action" "$target" "$peer" "$key"; fi
+    if [[ $action == delete && $nginx_route == 1 ]]; then apply_edge_nginx; fi
     if ! cmp -s "$tmp/next" "$cfg"; then
         mv -f -- "$tmp/next" "$cfg"
         changed=1
     fi
     systemctl is-enabled --quiet haproxy || systemctl enable haproxy
     if (( changed )) || ! systemctl is-active --quiet haproxy ||
-        [[ $action == add && -z $(listener "$port") ]]; then
+        { [[ $action == add ]] && ! edge_listener "$port"; }; then
         systemctl reload-or-restart haproxy
     fi
     if [[ $action == add ]]; then
         wait_listener "$port" || die "HAProxy не открыл TCP $port."
+        if (( nginx_route )); then apply_edge_nginx; fi
     elif ! awk -v port="$port" '$1==port {found=1} END {exit !found}' "$tmp/routes"; then
         drop_ufw_rules "xa-edge-$port"
     fi
@@ -426,15 +611,63 @@ edit_edge() {
     if [[ $action == delete && $mode == https ]]; then drop_edge_cert "$name"; fi
     rollback=()
     if [[ $action == add && $mode == ssh ]]; then
-        local hostkey
-        hostkey=$(awk '{print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub) || die 'Не найден ключ ed25519 сервера SSH.'
-        printf '\nНа иностранном сервере в relay.sh receive → ssh укажите:\n'
-        printf '  SSH-порт этого сервера: %s\n  порт туннеля: %s\n  ключ этого сервера: %s\n' \
-            "$(ssh_ports | head -n 1)" "$target" "$hostkey"
+        show_tunnel_details "$target"
     fi
 }
 
 edit_edge_ssh() { edit_edge "$1" ssh; }
+
+rollback_panel_443() {
+    local ok=0
+    if [[ $role == attach-panel-443 ]]; then systemctl stop nginx || ok=1; fi
+    rollback_edge 443 panel || ok=1
+    return "$ok"
+}
+
+# Used by the panel installer while nginx is stopped and the old HAProxy routes still work.
+switch_panel_443() {
+    local panel_sni
+    routes=$(edge_routes)
+    if ! grep -q '^443 ' <<< "$routes"; then
+        if [[ $role == attach-panel-443 ]]; then systemctl start nginx; fi
+        return
+    fi
+    if [[ $role == attach-panel-443 ]]; then
+        panel_sni=$(edge_panel_sni)
+        domain_ok "$panel_sni" || die 'Не удалось определить SNI панели nginx.'
+        if awk -v name="$panel_sni" '$1==443 && $2==name {found=1} END {exit !found}' <<< "$routes"; then
+            die "Домен панели $panel_sni уже используется прокидом на 443."
+        fi
+        shared_443=1
+    else
+        shared_443=0
+        if ! grep -qx '# xa-nginx-443' "$cfg"; then return 0; fi
+    fi
+    tmp=$(mktemp -d /etc/haproxy/.xa-relay.XXXXXXXX)
+    cp -p -- "$cfg" "$tmp/previous"
+    printf '%s\n' "$routes" > "$tmp/routes"
+    build_edge > "$tmp/next"
+    haproxy -c -f "$tmp/next"
+    chmod --reference="$cfg" "$tmp/next"
+    chown --reference="$cfg" "$tmp/next"
+    if (( shared_443 )); then prepare_edge_nginx; fi
+    rollback=(rollback_panel_443)
+    mv -f -- "$tmp/next" "$cfg"
+    systemctl reload-or-restart haproxy
+    if (( shared_443 )); then
+        # HAProxy can return from reload before its old worker releases TCP 443.
+        for _ in {1..25}; do
+            [[ -z $(listener 443) && -S $edge_socket ]] && break
+            sleep .2
+        done
+        [[ -z $(listener 443) && -S $edge_socket ]] || die 'HAProxy не освободил TCP 443 для nginx.'
+        apply_edge_nginx
+    else
+        wait_listener 443 || die 'HAProxy не открыл TCP 443.'
+        allow_port 443/tcp xa-edge-443
+    fi
+    rollback=()
+}
 
 udp_route_rule() {
     ufw route allow proto udp from any to "$1" port "$2" comment "xa-edge-udp-${1//./-}-$2"
@@ -528,15 +761,15 @@ EOF
 }
 
 receive_status() {
-    local file port ip kind status tag target host ssh_port empty=1
-    printf '\nПриёмы: протокол, порт, IPv4 VPS-прокидчика, назначение\n'
+    local file port ip kind status tag target host target_host ssh_port empty=1
+    printf '\nПРИЁМЫ И ИСХОДЯЩИЕ SSH-ТУННЕЛИ\n'
     for file in "$stream"/xa-receive-*.conf "$stream"/timeweb.conf; do
         [[ -f $file ]] || continue
         empty=0
         receive_info "$file"
         status='не слушает'
         [[ -z $(listener "$port") ]] || status='слушает'
-        printf '  TCP %s  ←  %s  →  %s (%s)\n' "$port" "$ip" "$kind" "$status"
+        printf '  TCP %s  ←  %s  →  %s (%s)\n' "$port" "$ip" "$(receive_label "$kind" "$target_host" "$target")" "$status"
     done
     for file in "$NFT_RELAY"/receive-udp-*.nft; do
         [[ -f $file ]] || continue
@@ -551,10 +784,10 @@ receive_status() {
     for file in /etc/systemd/system/xa-tunnel-*.service; do
         [[ -f $file ]] || continue
         empty=0
-        read -r _ _ host ssh_port port kind < "$file"
+        read -r _ _ host ssh_port port kind target_host target < "$file"
         status='не подключён'
         if tunnel_connected "${file##*/}" "$ssh_port"; then status='подключён'; fi
-        printf '  SSH %s:%s, туннель 127.0.0.1:%s  →  %s (%s)\n' "$host" "$ssh_port" "$port" "$kind" "$status"
+        printf '  SSH %s:%s, туннель 127.0.0.1:%s  →  %s (%s)\n' "$host" "$ssh_port" "$port" "$(receive_label "$kind" "$target_host" "$target")" "$status"
     done
     if (( empty )); then echo '  Список пуст.'; fi
 }
@@ -569,10 +802,57 @@ receive_info() {
             END {if (port && ip && reality) print port, ip}
         ' "$file") || die "Не распознан старый конфиг $file."
         kind=reality
+        target_host=127.0.0.1 target=8443
     else
-        read -r _ _ port ip kind < "$file"
+        read -r _ _ port ip kind target_host target < "$file"
     fi
     port_ok "$port" && ip_ok "$ip" || die "Некорректный конфиг $file."
+}
+
+panel_installed() { [[ -f $stream/stream.conf && -f /etc/x-ui/x-ui.db ]]; }
+
+receive_label() {
+    case $1 in
+        reality) printf 'общий вход VLESS (REALITY и XHTTP)' ;;
+        https) printf 'VLESS XHTTP + TLS (nginx HTTPS)' ;;
+        forward) printf 'следующий VPS %s:%s' "$2" "$3" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+choose_receive_target() {
+    printf '\n1) Общий вход VLESS на этом VPS (REALITY и XHTTP)\n2) VLESS XHTTP + TLS на этом VPS (напрямую в nginx)\n3) Переслать на следующий VPS или во внутренний SSH-туннель\n'
+    ask 'Назначение [1–3]: ' receive_mode_ok; kind=$value
+    if [[ $kind == forward ]]; then
+        ask 'IPv4 или домен следующего VPS: ' host_ok; target_host=$value
+        ask 'TCP-порт приёма следующего VPS: ' port_ok; target=$value
+    else
+        panel_installed || die 'Для локального инбаунда требуется установка 3x-ui-auto. Для промежуточного VPS выберите пересылку.'
+        target_host=127.0.0.1
+        case $kind in
+            reality) target=8443 ;;
+            https) target=7443 ;;
+        esac
+        [[ $(listener "$target") == *"$target_host:$target "* ]] || die "Служба на $target_host:$target не слушает."
+    fi
+}
+
+ensure_forward_nginx() {
+    local active
+    require_packages nginx libnginx-mod-stream
+    install -d -m 0755 "$stream"
+    active=$(nginx -T)
+    if ! grep -Fq "include $stream/*.conf;" <<< "$active"; then
+        if grep -Eq '^[[:space:]]*stream[[:space:]]*\{' <<< "$active"; then
+            die "В nginx уже есть блок stream. Добавьте в него include $stream/*.conf;"
+        fi
+        printf 'stream { include %s/*.conf; }\n' "$stream" > /etc/nginx/modules-enabled/99-3x-ui-auto-forward.conf
+        if ! nginx -t; then
+            rm -f /etc/nginx/modules-enabled/99-3x-ui-auto-forward.conf
+            die 'Не удалось подключить конфигурацию пересылки nginx.'
+        fi
+    fi
+    if ! systemctl is-active --quiet nginx; then systemctl enable --now nginx; fi
 }
 
 migrate_panel_firewall() {
@@ -612,7 +892,13 @@ rollback_receive() {
 
 receive_prepare() {
     local proto=$1 port=$2 ip=$3 file=${4:-}
-    migrate_panel_firewall
+    if panel_installed; then
+        migrate_panel_firewall
+    else
+        require_packages ufw nftables
+        allow_ssh
+        enable_ufw
+    fi
     install -d -m 0755 "$NFT_RELAY"
     tmp=$(mktemp -d "$NFT_RELAY/.edit.XXXXXXXX")
     nft_file=$NFT_RELAY/receive-$proto-$port.nft
@@ -642,8 +928,8 @@ delete_receive_firewall() {
 }
 
 edit_receive() {
-    local action=$1 port ip kind file target nft_file legacy_port=
-    local saved_ip saved_kind
+    local action=$1 port ip kind file target target_host nft_file legacy_port=
+    local saved_ip saved_kind saved_target_host saved_target
     if [[ -f $stream/timeweb.conf ]]; then
         legacy_port=$(awk '$1=="listen" && $3=="proxy_protocol;" {print $2; exit}' "$stream/timeweb.conf")
     fi
@@ -659,22 +945,26 @@ edit_receive() {
         receive_info "$file"
         saved_ip=$ip
         saved_kind=$kind
+        saved_target_host=$target_host
+        saved_target=$target
     elif [[ $action == delete ]]; then
         echo 'Такого приёма нет.'
         return
     fi
     if [[ $action == add ]]; then
-        ask 'Публичный IPv4 сервера HAProxy: ' ip_ok; ip=$value
-        ask 'Назначение [reality/https]: ' receive_mode_ok; kind=$value
-        case $kind in
-            reality) target=8443 ;;
-            https) target=7443 ;;
-        esac
-        if [[ -f $file && ( $ip != "$saved_ip" || $kind != "$saved_kind" ) ]]; then
+        ask 'Публичный IPv4 предыдущего VPS: ' ip_ok; ip=$value
+        choose_receive_target
+        if [[ -f $file && ( $ip != "$saved_ip" || $kind != "$saved_kind" ||
+            ( $kind == forward && ( $target_host != "$saved_target_host" || $target != "$saved_target" ) ) ) ]]; then
             echo 'На этом TCP-порту уже есть приём. Удалите его перед заменой.'
             return 0
         fi
-        [[ $(listener "$target") == *"127.0.0.1:$target "* ]] || die "Служба на 127.0.0.1:$target не слушает."
+        if [[ $kind == forward ]]; then
+            if [[ $target == "$port" && ( $target_host == localhost || $target_host == 127.* ) ]]; then
+                die 'Порт приёма не может пересылать на себя.'
+            fi
+            ensure_forward_nginx
+        fi
     fi
 
     receive_prepare tcp "$port" "$ip" "$file"
@@ -684,12 +974,12 @@ edit_receive() {
         drop_ufw_rules "xa-receive-$port-(allow|deny)"
         if [[ ! -f $file ]]; then
             cat > "$tmp/next" <<EOF
-# xa-receive $port $ip $kind
+# xa-receive $port $ip $kind $target_host $target
 server {
     listen 0.0.0.0:$port proxy_protocol;
     set_real_ip_from $ip;
     proxy_protocol on;
-    proxy_pass 127.0.0.1:$target;
+    proxy_pass $target_host:$target;
 }
 EOF
             mv -f -- "$tmp/next" "$file"
@@ -721,6 +1011,7 @@ udp_free_port_ok() {
 # inbound port, and nothing but the relay reaches the receive port.
 edit_receive_udp() {
     local action=$1 port ip target nft_file tag= prior_ip= prior_target=
+    panel_installed || die 'Для приёма Hysteria 2 требуется установка 3x-ui-auto.'
     if [[ $action == add ]]; then
         ask 'UDP-порт приёма (свободный, на него шлёт прокидчик): ' udp_free_port_ok
     else
@@ -781,12 +1072,20 @@ rollback_tunnel() {
     systemctl daemon-reload
 }
 
+ensure_client_ssh_key() {
+    require_packages openssh-client
+    install -d -m 0700 "$TUNNEL_DIR"
+    if [[ ! -f $TUNNEL_DIR/id_ed25519 ]]; then
+        ssh-keygen -q -t ed25519 -N '' -C "xa-tunnel@$(hostname)" -f "$TUNNEL_DIR/id_ed25519"
+    fi
+}
+
 # The foreign node dials the Russian node over SSH and opens -R there; HAProxy on the Russian
 # node sends clients with PROXY v2 into it, so nothing ever connects to this server.
 edit_receive_ssh() {
-    local action=$1 host port ssh_port kind target unit file known key
-    ask 'Адрес российского сервера (IPv4 или домен): ' host_ok; host=$value
-    ask 'Порт туннеля на российском сервере: ' port_ok; port=$value
+    local action=$1 host port ssh_port kind target target_host unit file known key
+    ask 'Адрес входного VPS (IPv4 или домен): ' host_ok; host=$value
+    ask 'Порт туннеля на входном VPS: ' port_ok; port=$value
     unit=xa-tunnel-${host//[^a-z0-9]/-}-$port.service
     file=/etc/systemd/system/$unit
     known=$TUNNEL_DIR/known_hosts-${unit%.service}
@@ -801,18 +1100,9 @@ edit_receive_ssh() {
         echo 'Такой туннель уже есть. Удалите его перед заменой.'
         return 0
     fi
-    ask 'SSH-порт российского сервера: ' port_ok; ssh_port=$value
-    ask 'Назначение [reality/https]: ' receive_mode_ok; kind=$value
-    case $kind in
-        reality) target=8443 ;;
-        https) target=7443 ;;
-    esac
-    [[ $(listener "$target") == *"127.0.0.1:$target "* ]] || die "Служба на 127.0.0.1:$target не слушает."
-    require_packages openssh-client
-    install -d -m 0700 "$TUNNEL_DIR"
-    if [[ ! -f $TUNNEL_DIR/id_ed25519 ]]; then
-        ssh-keygen -q -t ed25519 -N '' -C "xa-tunnel@$(hostname)" -f "$TUNNEL_DIR/id_ed25519"
-    fi
+    ask 'SSH-порт входного VPS [22]: ' ssh_port_ok; ssh_port=$value
+    choose_receive_target
+    ensure_client_ssh_key
     printf '\nОткрытый ключ этого сервера (вставьте его на российском сервере в relay.sh edge → ssh):\n%s\n\n' \
         "$(cat "$TUNNEL_DIR/id_ed25519.pub")"
     ask 'Ключ российского сервера (строка ssh-ed25519 ..., которую показал relay.sh edge): ' pubkey_ok raw
@@ -824,7 +1114,7 @@ edit_receive_ssh() {
         printf '[%s]:%s %s\n' "$host" "$ssh_port" "$key" > "$known"
     fi
     cat > "$file" <<EOF
-# xa-tunnel $host $ssh_port $port $kind
+# xa-tunnel $host $ssh_port $port $kind $target_host $target
 [Unit]
 Description=3x-ui-auto reverse tunnel to $host:$port
 After=network-online.target
@@ -832,7 +1122,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/bin/ssh -4 -NT -F none -i $TUNNEL_DIR/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -p $ssh_port -R $port:127.0.0.1:$target $TUNNEL_USER@$host
+ExecStart=/usr/bin/ssh -4 -NT -F none -i $TUNNEL_DIR/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -p $ssh_port -R $port:$target_host:$target $TUNNEL_USER@$host
 Restart=always
 RestartSec=5
 
@@ -849,9 +1139,11 @@ EOF
     echo 'Туннель подключён.'
 }
 
-if [[ $role == receive ]]; then
-    [[ -f $stream/stream.conf && -f /etc/x-ui/x-ui.db ]] || die 'Штатная установка 3x-ui-auto не найдена.'
-fi
+case $role in
+    status) edge_status; receive_status; exit 0 ;;
+    ssh-key) ensure_client_ssh_key; cat "$TUNNEL_DIR/id_ed25519.pub"; exit ;;
+    attach-panel-443|release-panel-443) switch_panel_443; exit ;;
+esac
 
 while true; do
     "${role}_status"
@@ -864,7 +1156,8 @@ while true; do
         1|2)
             action=add
             [[ $value == 1 ]] || action=delete
-            ask 'Протокол [tcp/udp/ssh]: ' proto_ok
+            printf '\n1) TCP\n2) UDP (Hysteria 2)\n3) Обратный SSH-туннель\n'
+            ask 'Протокол [1–3]: ' proto_ok
             if [[ $value == tcp ]]; then "edit_$role" "$action"; else "edit_${role}_$value" "$action"; fi
             ;;
         0) break ;;
