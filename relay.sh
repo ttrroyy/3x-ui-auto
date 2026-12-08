@@ -394,15 +394,18 @@ drop_edge_cert() {
 }
 
 prepare_edge_nginx() {
-    local include="    include $edge_sni_dir/*.conf;" default=xray add_include=1
+    local include="    include $edge_sni_dir/*.conf;" default=xray add_include=1 add_bucket=1
     cp -p -- "$stream/stream.conf" "$tmp/nginx-previous"
     if [[ -f $edge_sni_map ]]; then cp -p -- "$edge_sni_map" "$tmp/sni-previous"; fi
     cp -p -- "$tmp/nginx-previous" "$tmp/nginx-next"
     if grep -Fxq "$include" "$tmp/nginx-next"; then add_include=0; fi
+    if grep -Eq '^[[:space:]]*map_hash_bucket_size[[:space:]]' "$tmp/nginx-previous"; then add_bucket=0; fi
     if grep -q '^443 - ' "$tmp/routes"; then default=unix:$edge_socket; fi
-    awk -v sni_include="$include" -v add_include="$add_include" -v fallback="$default" '
+    awk -v sni_include="$include" -v add_include="$add_include" -v fallback="$default" -v add_bucket="$add_bucket" '
+        $1 == "map_hash_bucket_size" && $2 + 0 < 512 { print "map_hash_bucket_size 512;"; next }
         $0 == "map $ssl_preread_server_name $sni_name {" {
             in_map=1
+            if (add_bucket) print "map_hash_bucket_size 512;"
             print
             if (add_include) print sni_include
             next

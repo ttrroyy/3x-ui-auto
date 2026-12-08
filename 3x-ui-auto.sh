@@ -871,6 +871,7 @@ configure_nginx() {
 
     # SNI stream on 443: REALITY first (8443), the TLS site/panel is the fallback (7443).
     cat > /etc/nginx/stream-enabled/stream.conf <<EOF
+map_hash_bucket_size 512;
 map \$ssl_preread_server_name \$sni_name {
     hostnames;
     include /etc/nginx/xa-relay-sni.d/*.conf;
