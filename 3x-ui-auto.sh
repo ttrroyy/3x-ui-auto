@@ -539,6 +539,8 @@ restore_preinstall_state() {
     done
     # Certificates and certbot state stay: never roll back a renewed certificate.
     [[ ! -s "$dir/baseline.tar" ]] || tar -xpf "$dir/baseline.tar" -C / \
+        --exclude='etc/fail2ban/jail.d/90-3x-ui-auto-relay.local' \
+        --exclude='etc/nginx/xa-relay-sni.d/haproxy-443.conf' \
         --exclude='etc/nginx/stream-enabled/xa-receive-*.conf' --exclude='etc/nginx/stream-enabled/timeweb.conf' \
         --exclude='etc/letsencrypt' --exclude='etc/letsencrypt/*' || {
             msg_err "Не удалось восстановить исходные файлы из снимка."
