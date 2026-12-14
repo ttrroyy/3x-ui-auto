@@ -2273,7 +2273,9 @@ setup_cron() {
     awk -v cert="$CERT_CRON" '$0 != cert' "$saved/root-crontab" > "$next" && printf '%s\n' "$CERT_CRON" >> "$next" || {
         rm -rf -- "$saved"; return 1;
     }
-    if ! { systemctl enable --now cron && systemctl mask --now certbot.timer && crontab "$next"; }; then
+    # Stop the active timer before masking it so systemd retains its trigger until stopped.
+    if ! { systemctl enable --now cron && systemctl stop certbot.timer &&
+           systemctl mask certbot.timer && crontab "$next"; }; then
         restore_renewal_state "$saved" || msg_err 'Не удалось полностью восстановить планировщик сертификатов.'
         rm -rf -- "$saved"
         return 1

@@ -67,4 +67,24 @@ grep -Fxq '2001:db8::1' "$RELAY_PEERS"
 rm -f -- "$file"
 sync_relay_peers
 [[ ! -e $RELAY_PEERS && ! -e $RELAY_JAIL ]]
+
+# Shared listeners must survive removal of either service, without taking user rules.
+ufw() {
+    case $1 in
+        show) cat "$t/shared" ;;
+        allow) echo "ufw allow $2 comment '$4'" > "$t/shared" ;;
+        *) return 1 ;;
+    esac
+}
+for pair in '443 xa-edge-443' '80 xa-edge-acme'; do
+    read -r port edge <<< "$pair"
+    echo "ufw allow $port/tcp comment '$edge'" > "$t/shared"
+    allow_port "$port/tcp" "xa-panel-web-$port"
+    grep -Fxq "ufw allow $port/tcp comment 'xa-panel-web-$port'" "$t/shared"
+    allow_port "$port/tcp" "$edge"
+    grep -Fxq "ufw allow $port/tcp comment '$edge'" "$t/shared"
+    echo "ufw allow $port/tcp comment 'custom'" > "$t/shared"
+    allow_port "$port/tcp" "$edge"
+    grep -Fxq "ufw allow $port/tcp comment 'custom'" "$t/shared"
+done
 echo ok

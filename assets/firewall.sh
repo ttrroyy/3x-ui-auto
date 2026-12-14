@@ -258,9 +258,18 @@ drop_ufw_rules() {
 }
 
 allow_port() {
-    local port=$1 tag=$2 rules
+    local port=$1 tag=$2 rules previous=
     rules=$(LC_ALL=C ufw show added)
-    if ! grep -Eq "^ufw allow $port( comment .*)?$" <<< "$rules"; then
+    # UFW has one comment per rule. Transfer ownership only between our own tags.
+    case "$port:$tag" in
+        443/tcp:xa-panel-web-443) previous=xa-edge-443 ;;
+        443/tcp:xa-edge-443) previous=xa-panel-web-443 ;;
+        80/tcp:xa-panel-web-80) previous=xa-edge-acme ;;
+        80/tcp:xa-edge-acme) previous=xa-panel-web-80 ;;
+    esac
+    if [[ -n $previous ]] && grep -Fxq "ufw allow $port comment '$previous'" <<< "$rules"; then
+        ufw allow "$port" comment "$tag"
+    elif ! grep -Eq "^ufw allow $port( comment .*)?$" <<< "$rules"; then
         ufw allow "$port" comment "$tag"
     fi
 }
@@ -385,6 +394,9 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     case ${1:-} in
         install) install_firewall "${2:-}" ;;
         remove)
+            if grep -q '^# xa-route .* https$' /etc/haproxy/haproxy.cfg 2>/dev/null; then
+                allow_port 80/tcp xa-edge-acme
+            fi
             drop_ufw_rules 'xa-panel-.*'
             if [[ ${2:-} == reinstall ]]; then
                 for file in /etc/nginx/stream-enabled/xa-receive-*.conf /etc/nginx/stream-enabled/timeweb.conf; do

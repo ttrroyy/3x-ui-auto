@@ -339,9 +339,11 @@ edge_cert() {
     hook=/etc/letsencrypt/renewal-hooks/deploy/90-xa-relay
     [[ -s $cert_dir/$name.pem && ! -s $lineage/fullchain.pem ]] && return 0
     require_packages certbot
-    allow_port 80/tcp xa-edge-acme
     if [[ ! -s $lineage/fullchain.pem ]]; then
         [[ -z $(listener 80) ]] || die 'TCP-порт 80 занят. Освободите его для HTTP-01 или используйте готовый PEM.'
+    fi
+    if panel_installed; then allow_port 80/tcp xa-panel-web-80; else allow_port 80/tcp xa-edge-acme; fi
+    if [[ ! -s $lineage/fullchain.pem ]]; then
         certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email \
             --cert-name "xa-relay-$name" -d "$name"
     fi
@@ -364,7 +366,7 @@ fi
 HOOK
     chmod 0700 "$hook"
     RENEWED_LINEAGE=$lineage "$hook" prepare
-    systemctl enable --now certbot.timer
+    if ! panel_installed; then systemctl enable --now certbot.timer; fi
 }
 
 public_tunnel() {
@@ -452,7 +454,7 @@ drop_edge_cert() {
     fi
     rm -f -- "$cert_dir/$name.pem"
     if ! awk '$5=="https" {found=1} END {exit !found}' "$tmp/routes"; then
-        drop_ufw_rules xa-edge-acme
+        if panel_installed; then allow_port 80/tcp xa-panel-web-80; else drop_ufw_rules xa-edge-acme; fi
         rm -f -- /etc/letsencrypt/renewal-hooks/deploy/90-xa-relay
     fi
 }
@@ -682,7 +684,11 @@ edit_edge() {
         wait_listener "$port" || die "HAProxy не открыл TCP $port."
         if (( nginx_route )); then apply_edge_nginx; fi
     elif ! awk -v port="$port" '$1==port {found=1} END {exit !found}' "$tmp/routes"; then
-        drop_ufw_rules "xa-edge-$port"
+        if (( nginx_route )); then
+            allow_port 443/tcp xa-panel-web-443
+        else
+            drop_ufw_rules "xa-edge-$port"
+        fi
     fi
     if [[ $mode == ssh ]]; then sync_relay_peers; fi
     if [[ $action == delete && $mode == https ]]; then drop_edge_cert "$name"; fi
