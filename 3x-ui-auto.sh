@@ -904,6 +904,7 @@ configure_nginx() {
 map_hash_bucket_size 512;
 map \$ssl_preread_server_name \$sni_name {
     hostnames;
+    include /etc/nginx/xa-relay-sni.d/*.conf;
     ${domain}    xray;
     default      xray;
 }
@@ -1098,7 +1099,7 @@ EOF
     ln -sf "/etc/nginx/sites-available/${domain}" /etc/nginx/sites-enabled/
     ln -sf /etc/nginx/sites-available/80.conf /etc/nginx/sites-enabled/
     nginx -t || { msg_err "nginx config check failed!"; return 1; }
-    systemctl start nginx || return 1
+    relay_panel_443 attach-panel-443 || return 1
 }
 
 # ─── Clash / Mihomo subscription ─────────────────────────────────────────────
@@ -1988,6 +1989,22 @@ run_script() (
     bash "$script" "$@"
 )
 
+relay_panel_443() {
+    local action=$1 relay
+    if ! grep -q '^# xa-route 443 ' /etc/haproxy/haproxy.cfg 2>/dev/null; then
+        if [[ $action == attach-panel-443 ]]; then systemctl start nginx; fi
+        return
+    fi
+    if [[ $action == release-panel-443 ]] &&
+       ! grep -qx '# xa-nginx-443' /etc/haproxy/haproxy.cfg; then return 0; fi
+    relay="$(dirname -- "$0")/relay.sh"
+    if [[ -f $relay ]]; then
+        bash "$relay" "$action"
+    else
+        run_script "${GITHUB_RAW}/relay.sh" "$action"
+    fi
+}
+
 run_guard() {
     if [[ "$1" != -install && -x "$GUARD_SELF" ]]; then
         bash "$GUARD_SELF" "$1" y
@@ -2302,6 +2319,7 @@ uninstall_xui() {
     run_log_policy remove || true
     cleanup_cover_site || return 1
     systemctl stop x-ui nginx xa-clash-sub xa-apply-qdisc xa-qdisc-sync.path 2>/dev/null || true
+    relay_panel_443 release-panel-443 || return 1
     if [[ -f "$dir/guard-installed" && ( -e "$GUARD_SELF" || -d /var/lib/3x-ui-auto/guard ) ]]; then
         msg_inf "Удаляю защиту от сканеров..."
         if [[ -x "$GUARD_SELF" ]]; then
@@ -2389,6 +2407,11 @@ confirm_reinstall() {
 main() {
     local step reinstall_certs=
     choose_domain || return 1
+    if [[ -f /etc/haproxy/haproxy.cfg ]] &&
+       ! awk -v domain="$domain" '$1=="#" && $2=="xa-route" && $3==443 && $4==domain {exit 1}' /etc/haproxy/haproxy.cfg; then
+        msg_err "Выберите для панели другой домен. SNI $domain уже используется прокидом на TCP 443."
+        return 1
+    fi
     choose_install_options || return 1
     if existing_install_detected; then
         reinstall_certs=$(cat "$STATE_DIR/new-certificate" 2>/dev/null)
