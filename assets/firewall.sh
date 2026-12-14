@@ -394,33 +394,16 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     case ${1:-} in
         install) install_firewall "${2:-}" ;;
         remove)
-            if grep -q '^# xa-route .* https$' /etc/haproxy/haproxy.cfg 2>/dev/null; then
+            if [[ -x /etc/letsencrypt/renewal-hooks/deploy/90-xa-relay ]] &&
+               grep -q '^# xa-route .* https$' /etc/haproxy/haproxy.cfg 2>/dev/null; then
                 allow_port 80/tcp xa-edge-acme
             fi
             drop_ufw_rules 'xa-panel-.*'
-            if [[ ${2:-} == reinstall ]]; then
-                for file in /etc/nginx/stream-enabled/xa-receive-*.conf /etc/nginx/stream-enabled/timeweb.conf; do
-                    [[ -f $file ]] || continue
-                    install -d -m 0700 "$RELAY_STASH"
-                    cp -p -- "$file" "$RELAY_STASH/"
-                done
-            else
-                rm -f -- /etc/nginx/stream-enabled/xa-receive-*.conf
-                drop_ufw_rules 'xa-receive-.*'
-                if compgen -G "$NFT_RELAY/receive-*.nft" >/dev/null; then
-                    rm -f -- "$NFT_RELAY"/receive-*.nft
-                    apply_relay_nft
-                fi
-                for file in /etc/systemd/system/xa-tunnel-*.service; do
-                    [[ -f $file ]] || continue
-                    systemctl disable --now "${file##*/}" || true
-                    rm -f -- "$file"
-                done
-                rm -rf -- /etc/3x-ui-auto/tunnel
-                systemctl daemon-reload
-                sync_relay_peers || true
-                remove_relay_nft_if_empty
-            fi
+            for file in /etc/nginx/stream-enabled/xa-receive-*.conf /etc/nginx/stream-enabled/timeweb.conf; do
+                [[ -f $file ]] || continue
+                install -d -m 0700 "$RELAY_STASH"
+                cp -p -- "$file" "$RELAY_STASH/"
+            done
             remove_old_firewall
             ;;
         iplimit) configure_iplimit "${2:-}" && sync_relay_peers ;;

@@ -530,12 +530,16 @@ save_preinstall_state() {
 
 restore_preinstall_state() {
     local dir="$STATE_DIR" path package
+    local stash=/etc/3x-ui-auto/relay-stream keep_stream=0
+    if compgen -G "$stash/*.conf" >/dev/null; then keep_stream=1; fi
     msg_inf "Восстанавливаю файлы и настройки, сохранённые до установки..."
     for path in "${OWNED_PATHS[@]}"; do
+        if (( keep_stream )) && [[ $path == /etc/nginx ]]; then continue; fi
         grep -Fxq "$path" "$dir/existing-paths" || rm -rf -- "$path"
     done
     # Certificates and certbot state stay: never roll back a renewed certificate.
     [[ ! -s "$dir/baseline.tar" ]] || tar -xpf "$dir/baseline.tar" -C / \
+        --exclude='etc/nginx/stream-enabled/xa-receive-*.conf' --exclude='etc/nginx/stream-enabled/timeweb.conf' \
         --exclude='etc/letsencrypt' --exclude='etc/letsencrypt/*' || {
             msg_err "Не удалось восстановить исходные файлы из снимка."
             return 1
@@ -543,12 +547,28 @@ restore_preinstall_state() {
     sysctl -w "net.core.default_qdisc=$(cat "$dir/qdisc")" >/dev/null 2>&1 || true
     sysctl -w "net.ipv4.tcp_congestion_control=$(cat "$dir/congestion-control")" >/dev/null 2>&1 || true
     restore_renewal_state "$dir/renewal-baseline" || return 1
-    if [[ -f "$dir/nginx-enabled" ]]; then systemctl enable nginx >/dev/null 2>&1 || true
-    else systemctl disable nginx >/dev/null 2>&1 || true; fi
-    [[ -f "$dir/nginx-active" ]] && systemctl start nginx >/dev/null 2>&1 || true
+    if [[ -x /etc/letsencrypt/renewal-hooks/deploy/90-xa-relay ]] &&
+       grep -q '^# xa-route .* https$' /etc/haproxy/haproxy.cfg 2>/dev/null; then
+        systemctl enable --now certbot.timer || return 1
+    fi
+    if (( keep_stream )); then
+        install -d -m 0755 /etc/nginx/stream-enabled || return 1
+        cp -p -- "$stash"/*.conf /etc/nginx/stream-enabled/ || return 1
+        if ! grep -FxqR 'stream { include /etc/nginx/stream-enabled/*.conf; }' /etc/nginx/nginx.conf /etc/nginx/modules-enabled; then
+            echo 'stream { include /etc/nginx/stream-enabled/*.conf; }' >> /etc/nginx/nginx.conf || return 1
+        fi
+        nginx -t && systemctl enable --now nginx || return 1
+        rm -f -- "$stash"/*.conf
+        rmdir "$stash" 2>/dev/null || true
+    else
+        if [[ -f "$dir/nginx-enabled" ]]; then systemctl enable nginx >/dev/null 2>&1 || true
+        else systemctl disable nginx >/dev/null 2>&1 || true; fi
+        [[ -f "$dir/nginx-active" ]] && systemctl start nginx >/dev/null 2>&1 || true
+    fi
     # No autoremove: it could remove packages installed by the administrator.
     msg_inf "Удаляю пакеты, установленные вместе с панелью (certbot сохраняется)..."
     for package in "${OWNED_PACKAGES[@]}"; do
+        if (( keep_stream )) && [[ $package == nginx* ]]; then continue; fi
         if ! grep -Fxq "$package" "$dir/packages" &&
            dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
             msg_inf "  Удаляю пакет: ${package}"
@@ -772,8 +792,10 @@ install_packages() {
     systemctl daemon-reload
     systemctl reset-failed nginx 2>/dev/null || true
     systemctl enable nginx >/dev/null 2>&1 || return 1
-    # nginx starts only after configure_nginx() wrote and tested the full config.
-    systemctl stop nginx 2>/dev/null || true
+    # Keep intermediate receivers online while downloading the panel.
+    if ! compgen -G '/etc/nginx/stream-enabled/xa-receive-*.conf' >/dev/null; then
+        systemctl stop nginx 2>/dev/null || true
+    fi
 }
 
 # ─── SSL certificates ────────────────────────────────────────────────────────
@@ -791,19 +813,23 @@ ensure_panel_cert_links() {
 }
 
 get_ssl_certs() {
-    local d="$domain"
+    local d="$domain" resume_nginx=0 issued=0
     if [[ -s "/etc/letsencrypt/live/${d}/fullchain.pem" && -s "/etc/letsencrypt/live/${d}/privkey.pem" ]]; then
         msg_inf "Using existing certificate for ${d}."
     else
-        systemctl stop nginx 2>/dev/null || true
+        if systemctl is-active --quiet nginx && [[ -n $(ss -Hltn 'sport = :80') ]]; then
+            systemctl stop nginx || return 1
+            resume_nginx=1
+        fi
         if [[ -n $(ss -Hltn 'sport = :80') ]]; then
+            if (( resume_nginx )); then systemctl start nginx || return 1; fi
             msg_err 'TCP 80 занят. Освободите его для HTTP-01 или заранее установите сертификат домена.'
             return 1
         fi
         certbot certonly --standalone --non-interactive --agree-tos \
-            --register-unsafely-without-email --cert-name "$d" -d "$d" || {
-                msg_err "$d SSL could not be generated! Check Domain/IP."; return 1;
-            }
+            --register-unsafely-without-email --cert-name "$d" -d "$d" && issued=1
+        if (( resume_nginx )); then systemctl start nginx || return 1; fi
+        (( issued )) || { msg_err "$d SSL could not be generated! Check Domain/IP."; return 1; }
         printf '%s\n' "$d" >> "${STATE_DIR}/new-certificate"
     fi
     ensure_panel_cert_links "$d"
@@ -1992,7 +2018,7 @@ run_script() (
 relay_panel_443() {
     local action=$1 relay
     if ! grep -q '^# xa-route 443 ' /etc/haproxy/haproxy.cfg 2>/dev/null; then
-        if [[ $action == attach-panel-443 ]]; then systemctl start nginx; fi
+        if [[ $action == attach-panel-443 ]]; then systemctl reload-or-restart nginx; fi
         return
     fi
     if [[ $action == release-panel-443 ]] &&
@@ -2342,7 +2368,8 @@ uninstall_xui() {
     systemctl disable x-ui xa-clash-sub xa-apply-qdisc xa-qdisc-sync.path 2>/dev/null || true
     remove_cron_job
     if [[ -f "$LIB_DIR/firewall.sh" ]]; then
-        bash "$LIB_DIR/firewall.sh" remove "${1:-}" || return 1
+        # Older installed helpers only preserve receivers and tunnels in reinstall mode.
+        bash "$LIB_DIR/firewall.sh" remove reinstall || return 1
     fi
     if systemctl is-active --quiet fail2ban; then fail2ban-client stop 3x-ipl >/dev/null 2>&1 || true; fi
     # Remove the panel's Fail2ban jail.
