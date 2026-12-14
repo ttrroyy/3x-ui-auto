@@ -10,6 +10,8 @@ source <(sed -n '
     /^die()/,/^\[\[ \$EUID/{ /^\[\[ \$EUID/!p; }
     /^receive_label()/,/^}/p
     /^choose_receive_target()/,/^}/p
+    /^public_tunnel()/,/^}/p
+    /^tunnel_port_ok()/,/^}/p
     /^edit_receive()/,/^udp_receive_port_ok()/{ /^udp_receive_port_ok()/!p; }
     /^edit_receive_ssh()/,/^}/{
         s|file=/etc/systemd/system/|file=$tmp/|
@@ -18,6 +20,7 @@ source <(sed -n '
 ' "$relay")
 
 ssh_ports() { echo 22; }
+tunnel_list() { echo '20443 192.0.2.3 ssh-ed25519 fixture'; }
 listener() { :; }
 require_packages() { :; }
 ipv6_ok() { [[ $1 == 2001:db8::* ]]; }
@@ -42,6 +45,10 @@ tunnel_wait() { :; }
 edge_ssh_add_port_ok 0
 ssh_port_ok 22
 if receive_port_ok 22; then exit 1; fi
+legacy_port= routes= port=10443
+if receive_port_ok 20443 2>/dev/null; then exit 1; fi
+if tunnel_port_ok 10443 2>/dev/null; then exit 1; fi
+tunnel_port_ok 20444
 
 for incoming in tcp tcp6 ssh; do
     for outgoing in tcp tcp6 ssh; do

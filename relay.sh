@@ -111,10 +111,21 @@ proto_ok() {
 ssh_port_ok() { value=${1:-22}; port_ok "$value"; }
 edge_ssh_add_port_ok() { [[ $1 == 0 ]] || edge_port_ok "$1"; }
 edge_ssh_delete_port_ok() { [[ $1 == 0 ]] || port_ok "$1"; }
+available_for_tcp() {
+    # A disconnected reverse tunnel still owns its port when SSH reconnects.
+    if tunnel_list | awk -v port="$1" '$1==port {found=1} END {exit !found}'; then
+        echo "Порт $1 зарезервирован для обратного SSH-туннеля на этом VPS. Выберите другой порт." >&2
+        return 1
+    fi
+}
 receive_port_ok() {
     port_ok "$1" && [[ $1 != 80 && $1 != 443 && $1 != 7443 && $1 != 8443 ]] &&
         ! ssh_ports | grep -Fx "$1" >/dev/null || return 1
-    [[ $1 == "$legacy_port" || -f $stream/xa-receive-$1.conf || -z $(listener "$1") ]]
+    available_for_tcp "$1" || return 1
+    if [[ $1 != "$legacy_port" && ! -f $stream/xa-receive-$1.conf && -n $(listener "$1") ]]; then
+        echo "TCP-порт $1 занят на этом VPS. Для приёма нужен отдельный свободный порт." >&2
+        return 1
+    fi
 }
 
 [[ $EUID == 0 ]] || die 'Запустите скрипт от root.'
@@ -216,6 +227,7 @@ edge_panel_sni() {
 
 edge_port_ok() {
     port_ok "$1" || return 1
+    available_for_tcp "$1" || return 1
     [[ -z $(listener "$1") ]] || grep -q "^$1 " <<< "$routes" ||
         { [[ $1 == 443 && -f $stream/stream.conf && -n $(edge_panel_sni) ]] &&
           ss -Hltnp 'sport = :443' | grep -q '"nginx"'; }
@@ -374,8 +386,11 @@ public_tunnel() {
 }
 
 tunnel_port_ok() {
-    port_ok "$1" && [[ -z $(listener "$1") ]] && ! public_tunnel "$1" &&
-        ! tunnel_list | awk -v port="$1" '$1==port {found=1} END {exit !found}'
+    port_ok "$1" && available_for_tcp "$1" || return 1
+    if [[ $1 == "${port:-}" || -f $stream/xa-receive-$1.conf || -n $(listener "$1") ]] || public_tunnel "$1"; then
+        echo "Для туннеля нужен свободный порт на этом VPS, отличный от публичного порта и порта приёма." >&2
+        return 1
+    fi
 }
 pubkey_ok() {
     [[ $1 =~ ^ssh-ed25519\ AAAA[A-Za-z0-9+/]+=*(\ .*)?$ ]] && ssh-keygen -l -f - <<< "$1" >/dev/null 2>&1
@@ -620,7 +635,12 @@ edit_edge() {
             ask 'IPv4 или домен назначения: ' host_ok
         fi
         host=$value
-        ask 'TCP-порт назначения (обычно 443 для HTTPS): ' port_ok; target=$value
+        if [[ $mode == https ]]; then
+            ask 'HTTPS-порт сервера подписки (обычно 443): ' port_ok
+        else
+            ask 'TCP-порт на следующем VPS (порт приёма для relay.sh receive): ' port_ok
+        fi
+        target=$value
         if [[ $kind == tcp6 ]]; then
             host=$(ipv6_path "$host" "$target") || return 0
         fi
@@ -1262,7 +1282,7 @@ while true; do
         1|2)
             action=add
             [[ $value == 1 ]] || action=delete
-            printf '\n1) TCP\n2) UDP (Hysteria 2)\n3) Обратный SSH-туннель\n'
+            printf '\n1) TCP по IPv4\n2) UDP (Hysteria 2)\n3) Обратный SSH-туннель\n'
             echo '4) TCP между VPS по IPv6'
             ask 'Протокол [1–4]: ' proto_ok
             case $value in
