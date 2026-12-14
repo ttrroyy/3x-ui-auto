@@ -74,14 +74,6 @@ else:
     sys.exit("Проверьте публичный IPv6, маршрут, порт приёма и firewall.")
 PY
 }
-check_ipv6() {
-    local host
-    require_packages python3
-    ask 'IPv6 или домен приёмника: ' ipv6_host_ok
-    host=$value
-    ask 'TCP-порт приёма: ' port_ok
-    ipv6_path "$host" "$value" >/dev/null || echo 'TCP по IPv6 недоступен.'
-}
 edge_mode_ok() {
     case $1 in
         1|proxy) value=proxy ;;
@@ -916,7 +908,7 @@ panel_installed() { [[ -f $stream/stream.conf && -f /etc/x-ui/x-ui.db ]]; }
 
 receive_label() {
     case $1 in
-        reality) printf 'общий вход (REALITY и XHTTP)' ;;
+        reality) printf 'Общий вход' ;;
         https) printf 'HTTPS-приём через nginx' ;;
         forward)
             if [[ $2 == 127.* || $2 == ::1 || $2 == localhost ]]; then
@@ -929,7 +921,7 @@ receive_label() {
 }
 
 choose_receive_target() {
-    printf '\n1) Общий вход на этом VPS (REALITY и XHTTP)\n2) Переслать на следующий VPS или во внутренний SSH-туннель\n'
+    printf '\n1) Общий вход\n2) Переслать на следующий VPS или во внутренний SSH-туннель\n'
     ask 'Назначение [1–2]: ' receive_mode_ok; kind=$value
     if [[ $kind == forward ]]; then
         require_packages python3
@@ -1273,10 +1265,10 @@ esac
 
 while true; do
     "${role}_status"
-    printf '\n1) Добавить  2) Удалить  3) Проверить TCP по IPv6  0) Выход\n'
+    printf '\n1) Добавить  2) Удалить  0) Выход\n'
     while true; do
         read -rp '> ' value || break 2
-        [[ $value == [0123] ]] && break
+        [[ $value == [012] ]] && break
     done
     case $value in
         1|2)
@@ -1290,7 +1282,6 @@ while true; do
                 *) "edit_${role}_$value" "$action" ;;
             esac
             ;;
-        3) check_ipv6 ;;
         0) break ;;
     esac
     if [[ -n $tmp ]]; then rm -r -- "$tmp"; tmp=; fi
