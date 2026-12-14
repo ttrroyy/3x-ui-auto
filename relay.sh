@@ -234,7 +234,7 @@ edge_status() {
     routes=$(edge_routes)
     shared_443=0
     if [[ -f $cfg ]] && grep -qx '# xa-nginx-443' "$cfg"; then shared_443=1; fi
-    printf '\nПРОКИДЫ И ВНУТРЕННИЕ SSH-ВХОДЫ\n'
+    printf '\nПРОКИДЫ\n'
     while read -r port name host target mode; do
         [[ -n $port ]] || continue
         status='не слушает'
@@ -845,7 +845,7 @@ EOF
 
 receive_status() {
     local file port ip kind status tag target host target_host ssh_port empty=1
-    printf '\nПРИЁМЫ И ИСХОДЯЩИЕ SSH-ТУННЕЛИ\n'
+    printf '\nПРИЁМЫ\n'
     for file in "$stream"/xa-receive-*.conf "$stream"/timeweb.conf; do
         [[ -f $file ]] || continue
         empty=0
