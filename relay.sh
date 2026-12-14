@@ -599,8 +599,8 @@ edit_edge() {
         fi
         mode=ssh host=127.0.0.1
         ask 'Порт туннеля на 127.0.0.1 этого сервера (например, 20443): ' tunnel_port_ok; target=$value
-        ask 'IPv4 иностранного сервера: ' ip_ok; peer=$value
-        ask 'Открытый ключ иностранного сервера (строка ssh-ed25519 ...): ' pubkey_ok raw
+        ask 'IPv4 следующего VPS, который подключится по SSH: ' ip_ok; peer=$value
+        ask 'Открытый ключ следующего VPS (строка ssh-ed25519 ...): ' pubkey_ok raw
         key=$(awk '{print $1, $2}' <<< "$value")
     elif [[ $action == add ]]; then
         printf '\n1) TCP с передачей IP клиента (для relay.sh receive)\n2) Обычный TCP\n'
@@ -870,7 +870,7 @@ receive_status() {
         read -r _ _ host ssh_port port kind target_host target < "$file"
         status='не подключён'
         if tunnel_connected "${file##*/}" "$ssh_port"; then status='подключён'; fi
-        printf '  SSH %s:%s, туннель 127.0.0.1:%s  →  %s (%s)\n' "$host" "$ssh_port" "$port" "$(receive_label "$kind" "$target_host" "$target")" "$status"
+        printf '  SSH к %s:%s, порт на том VPS 127.0.0.1:%s  →  %s (%s)\n' "$host" "$ssh_port" "$port" "$(receive_label "$kind" "$target_host" "$target")" "$status"
     done
     if (( empty )); then echo '  Список пуст.'; fi
 }
@@ -898,7 +898,12 @@ receive_label() {
     case $1 in
         reality) printf 'общий вход (REALITY и XHTTP)' ;;
         https) printf 'HTTPS-приём через nginx' ;;
-        forward) printf 'следующий VPS %s:%s' "$(endpoint_host "$2")" "$3" ;;
+        forward)
+            if [[ $2 == 127.* || $2 == ::1 || $2 == localhost ]]; then
+                printf 'локальный адрес %s:%s' "$(endpoint_host "$2")" "$3"
+            else
+                printf 'следующий VPS %s:%s' "$(endpoint_host "$2")" "$3"
+            fi ;;
         *) printf '%s' "$1" ;;
     esac
 }
@@ -908,8 +913,8 @@ choose_receive_target() {
     ask 'Назначение [1–2]: ' receive_mode_ok; kind=$value
     if [[ $kind == forward ]]; then
         require_packages python3
-        ask 'IPv4, IPv6 или домен следующего VPS: ' forward_host_ok; target_host=$value
-        ask 'TCP-порт приёма следующего VPS: ' port_ok; target=$value
+        ask 'IPv4, IPv6 или домен следующего VPS (для туннеля на этом VPS — 127.0.0.1): ' forward_host_ok; target_host=$value
+        ask 'TCP-порт приёма или внутренний порт туннеля: ' port_ok; target=$value
         if [[ $target_host == *:* ]]; then
             target_host=$(ipv6_path "$target_host" "$target") || die 'Следующий VPS недоступен по IPv6.'
         fi
@@ -1183,8 +1188,8 @@ ensure_client_ssh_key() {
 edit_receive_ssh() {
     local action=$1 host port ssh_port kind target target_host unit file known key
     local ssh_family=-4
-    ask 'Адрес входного VPS (IPv4 или домен): ' host_ok; host=$value
-    ask 'Порт туннеля на входном VPS: ' port_ok; port=$value
+    ask 'Адрес предыдущего VPS (IPv4 или домен): ' host_ok; host=$value
+    ask 'Порт туннеля на предыдущем VPS: ' port_ok; port=$value
     unit=xa-tunnel-${host//[^a-z0-9]/-}-$port.service
     file=/etc/systemd/system/$unit
     known=$TUNNEL_DIR/known_hosts-${unit%.service}
@@ -1199,14 +1204,14 @@ edit_receive_ssh() {
         echo 'Такой туннель уже есть. Удалите его перед заменой.'
         return 0
     fi
-    ask 'SSH-порт входного VPS [22]: ' ssh_port_ok; ssh_port=$value
+    ask 'SSH-порт предыдущего VPS [22]: ' ssh_port_ok; ssh_port=$value
     choose_receive_target
     # -4 also restricts the outbound side of -R. Bind just the SSH connection to IPv4.
     if [[ $target_host == *:* ]]; then ssh_family=-oBindAddress=0.0.0.0; fi
     ensure_client_ssh_key
-    printf '\nОткрытый ключ этого сервера (вставьте его на российском сервере в relay.sh edge → ssh):\n%s\n\n' \
+    printf '\nОткрытый ключ этого VPS для предыдущего VPS (relay.sh edge → 1 → 3):\n%s\n\n' \
         "$(cat "$TUNNEL_DIR/id_ed25519.pub")"
-    ask 'Ключ российского сервера (строка ssh-ed25519 ..., которую показал relay.sh edge): ' pubkey_ok raw
+    ask 'Ключ SSH-сервера предыдущего VPS (строка ssh-ed25519 из relay.sh edge): ' pubkey_ok raw
     key=$(awk '{print $1, $2}' <<< "$value")
     rollback=(rollback_tunnel "$unit" "$file" "$known")
     if [[ $ssh_port == 22 ]]; then
@@ -1234,7 +1239,7 @@ EOF
     systemctl enable --now "$unit"
     if ! tunnel_wait "$unit" "$ssh_port"; then
         journalctl -u "$unit" -n 15 --no-pager >&2 || true
-        die 'Туннель не подключился. Проверьте маршрут ssh на российском сервере, ключи и доступ к его SSH.'
+        die 'Туннель не подключился. Проверьте маршрут на предыдущем VPS, ключи и доступ к его SSH-порту.'
     fi
     rollback=()
     echo 'Туннель подключён.'
