@@ -1568,7 +1568,10 @@ domain_restart() {
 }
 
 rollback_domain() {
-    local failed=0
+    # Bash may unwind edit_domain's locals before running the EXIT trap.
+    local name=$1 main=$2 site=$3 probe=$4 failed=0
+    # Existing sites are touched only after a successful database transaction.
+    if [[ -f $tmp/old && ! -f $tmp/undo ]]; then return 0; fi
     if [[ -f $tmp/old ]]; then
         cp -p "$tmp/old" "$site" || failed=1
     else
@@ -1612,7 +1615,7 @@ edit_domain() {
         read -rp '1) Продолжить  0) Отмена: ' value
         [[ $value == 1 ]] || return 0
         cp -p "$site" "$tmp/old"
-        rollback=(rollback_domain)
+        rollback=(rollback_domain "$name" "$main" "$site" "$probe")
         domain_db hy2
         domain_restart || die 'Не запустились входы Xray.'
         [[ -n $(ss -Hlun "sport = :$udp_local") ]] || die 'Не запустился вход Hysteria 2.'
@@ -1637,11 +1640,11 @@ edit_domain() {
         read -rp '1) Удалить  0) Отмена: ' value
         [[ $value == 1 ]] || return 0
         cp -p "$site" "$tmp/old"
-        rollback=(rollback_domain)
+        rollback=(rollback_domain "$name" "$main" "$site" "$probe")
+        domain_db remove
         rm -f -- "$site"
         nginx -t
         systemctl reload nginx
-        domain_db remove
         domain_restart || die 'Не запустились входы Xray.'
         rollback=()
         rm -f -- "$state"
@@ -1663,10 +1666,10 @@ edit_domain() {
     [[ $value == 1 ]] || return 0
     install -d -m 0700 "$domain_root"
     install -d -m 0755 "$domain_web" "$domain_web/.well-known" "$domain_web/.well-known/acme-challenge"
-    rollback=(rollback_domain)
-    domain_site "/etc/letsencrypt/live/$main"
     token=$(openssl rand -hex 24)
     probe=$domain_web/.well-known/acme-challenge/$token
+    rollback=(rollback_domain "$name" "$main" "$site" "$probe")
+    domain_site "/etc/letsencrypt/live/$main"
     printf '%s' "$token" > "$probe"
     chmod 644 "$probe"
     # The temporary vhost still has the panel certificate. Only probe a random

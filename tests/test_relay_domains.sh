@@ -61,6 +61,41 @@ domain_db remove
 [[ $(db "SELECT json_array_length(stream_settings,'$.realitySettings.serverNames') FROM inbounds WHERE port=8443") == 1 ]]
 domain_db undo
 [[ $(db 'SELECT COUNT(*) FROM client_inbounds') == 1 ]]
+# Exercise the EXIT trap after edit_domain has unwound its local variables.
+# The failing nginx check must restore both the DB and the removed site.
+echo original > "$tmp/zz-xa-$name.conf"
+set +e
+(
+    set -e
+    root=$tmp
+    source <(sed -n '/^cleanup()/,/^}/p; /^edit_domain()/,/^}/p; /^rollback_domain()/,/^}/p' "$relay" |
+        sed 's|/etc/nginx/sites-enabled/|$root/|g;s|/etc/x-ui/x-ui.db|$root/db|g')
+    panel_installed() { return 0; }
+    systemctl() { return 0; }
+    edge_panel_sni() { echo origin.example.org; }
+    domain_ok() { return 0; }
+    ask() { value=relay.example.org; }
+    nginx() {
+        [[ -f $root/zz-xa-relay.example.org.conf ]] && return 0
+        touch "$root/failed-check"
+        return 1
+    }
+    domain_restart() { touch "$root/restored"; }
+    downloaded_helper='' NFT_RELAY=$root
+    rollback=()
+    unset name main site probe
+    trap cleanup EXIT
+    edit_domain remove <<<1
+) > "$tmp/log" 2>&1
+rc=$?
+set -e
+if [[ $rc == 0 || ! -e $tmp/failed-check || ! -e $tmp/restored ]]; then
+    cat "$tmp/log"
+    exit 1
+fi
+grep -qx original "$tmp/zz-xa-$name.conf"
+[[ $(db 'SELECT COUNT(*) FROM inbounds') == 4 ]]
+[[ $(db "SELECT json_array_length(stream_settings,'$.realitySettings.serverNames') FROM inbounds WHERE port=8443") == 2 ]]
 # Pre-migration IDs and groups must never be used to delete existing hosts.
 echo '{"1":"initial","2":"manual","4":"other"}' > "$tmp/$name.json"
 domain_db remove
