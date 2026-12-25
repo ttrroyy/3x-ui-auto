@@ -10,19 +10,32 @@ source <(sed -n '/^domain_db() {/,/^}/p' "$relay" | sed "s|/etc/x-ui/x-ui.db|$tm
 db() { sqlite3 "$tmp/db" "$1"; }
 db "$(cat <<'SQL'
 CREATE TABLE inbounds (id INTEGER PRIMARY KEY,user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,settings,stream_settings,tag,sniffing);
-CREATE TABLE hosts(id INTEGER PRIMARY KEY,inbound_id,group_id,remark,address,port,sni,security,host_header,alpn,fingerprint,snis,pinned_peer_cert_sha256);
+CREATE TABLE hosts(id INTEGER PRIMARY KEY,inbound_id,group_id,sort_order,remark,address,port,sni,security,host_header,alpn,fingerprint,snis,pinned_peer_cert_sha256);
 CREATE TABLE client_inbounds(client_id,inbound_id);
-INSERT INTO inbounds (port,listen,protocol,enable,stream_settings) VALUES
-(8443,'127.0.0.1','vless',1,'{"realitySettings":{"serverNames":["origin.example.org"]}}'),
-(10080,'127.0.0.1','vless',1,'{"xhttpSettings":{"host":"origin.example.org"}}'),
-(30000,'','hysteria',1,'{"tlsSettings":{"serverName":"origin.example.org","certificates":[{"certificateFile":"/root/cert/origin.example.org/fullchain.pem"}]}}');
+CREATE TABLE settings(key,value);
+SQL
+)"
+# Exercise the installer DB writers without installing services.
+installer=$(dirname "$relay")/3x-ui-auto.sh
+XUIDB=$tmp/db domain=$main HP=https://$main
+sub_port=12345 sub_path=sub json_path=json xhttp_path=transport
+private_key=fixture public_key=fixture shor=(fixture) emoji_flag=test
+hy2_port=30000 salamander_pass=fixture EMOJI_FLAG=test
+gen_group_id() { echo "$RANDOM"; }
+source <(sed -n '/^    python3 .*<<PY_XA_DB /,/^PY_XA_DB$/p' "$installer")
+[[ $(db 'SELECT COUNT(*) FROM hosts') == 2 ]]
+[[ $(db "SELECT COUNT(*) FROM hosts WHERE address='$main' AND sni='$main' AND port=443 AND remark IN ('tcp-reality','xhttp-tls')") == 2 ]]
+source <(sed -n '/^    python3 .*hy2_port.*salamander_pass/,/^PY$/p' "$installer")
+[[ $(db 'SELECT COUNT(*) FROM hosts') == 3 ]]
+[[ $(db "SELECT COUNT(*) FROM hosts WHERE address='$main' AND port=$hy2_port AND remark='hy2'") == 1 ]]
+db "$(cat <<'SQL'
 UPDATE inbounds SET settings='{"version":2,"clients":[{"email":"original"}]}' WHERE id=3;
 INSERT INTO client_inbounds VALUES (9,3);
 CREATE TRIGGER no_client_add BEFORE INSERT ON client_inbounds BEGIN SELECT RAISE(ABORT,'client insert'); END;
 CREATE TRIGGER no_client_edit BEFORE UPDATE ON client_inbounds BEGIN SELECT RAISE(ABORT,'client update'); END;
 CREATE TRIGGER no_client_delete BEFORE DELETE ON client_inbounds BEGIN SELECT RAISE(ABORT,'client delete'); END;
 CREATE TRIGGER no_other_changes BEFORE UPDATE ON inbounds WHEN OLD.id != 1 BEGIN SELECT RAISE(ABORT,'unrelated inbound'); END;
-INSERT INTO hosts(inbound_id,group_id,address) VALUES (1,'initial','origin.example.org');
+UPDATE hosts SET group_id='initial' WHERE inbound_id=1;
 INSERT INTO hosts(inbound_id,group_id,address,sni) VALUES (2,'manual','relay.example.org','relay.example.org');
 CREATE TRIGGER no_add BEFORE INSERT ON hosts BEGIN SELECT RAISE(ABORT,'host insert'); END;
 CREATE TRIGGER no_edit BEFORE UPDATE ON hosts BEGIN SELECT RAISE(ABORT,'host update'); END;
@@ -58,5 +71,5 @@ if domain_db remove 2>/dev/null; then exit 1; fi
 db "DROP TRIGGER no_add; INSERT INTO hosts(inbound_id,group_id,address) VALUES (4,'other','$name');"
 if domain_db remove 2>/dev/null; then exit 1; fi
 [[ $(db 'SELECT COUNT(*) FROM inbounds') == 4 ]]
-[[ $(db 'SELECT COUNT(*) FROM hosts') == 3 ]]
+[[ $(db 'SELECT COUNT(*) FROM hosts') == 5 ]]
 echo ok
