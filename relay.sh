@@ -1371,19 +1371,16 @@ domain_root=/etc/3x-ui-auto/domains
 domain_web=/var/www/xa-acme
 domain_timer=xa-domains-renew
 
-# Record ownership separately so removal never deletes a manually created host.
+# Hosts belong to the operator. Track only the optional HY2 inbound.
 domain_db() {
-    python3 - "$1" "$name" "$main" "$tmp" "$domain_root" "${udp_port:-0}" "${udp_local:-0}" <<'PY'
-import json, pathlib, secrets, sqlite3, sys
-action, name, main, temp, root, port = sys.argv[1:7]
+    python3 - "$1" "$name" "$main" "$tmp" "$domain_root" "${udp_local:-0}" <<'PY'
+import json, pathlib, sqlite3, sys
+action, name, main, temp, root, local = sys.argv[1:]
 state = pathlib.Path(root, name + ".json")
 undo = pathlib.Path(temp, "undo")
 db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=rw", uri=True, timeout=10)
 db.row_factory = sqlite3.Row
 db.execute("BEGIN IMMEDIATE")
-
-def insert(host,table="hosts"):
-    db.execute(f"INSERT INTO {table} ({','.join(host)}) VALUES ({','.join('?'*len(host))})", list(host.values()))
 
 def update(i, stream):
     db.execute("UPDATE inbounds SET stream_settings=? WHERE id=?", (json.dumps(stream),i))
@@ -1392,17 +1389,13 @@ if action == "undo":
     backup = json.loads(undo.read_text())
     for i,stream in backup["streams"].items():
         update(i,stream)
-    for group in backup["added"]:
-        db.execute("DELETE FROM hosts WHERE group_id=?", (group,))
     if "new_inbound" in backup:
         i = backup["new_inbound"]
         db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
         db.execute("DELETE FROM inbounds WHERE id=?", (i,))
     for table,rows in backup.get("deleted", {}).items():
         for row in rows:
-            insert(row,table)
-    for host in backup["removed"]:
-        insert(host)
+            db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?'*len(row))})", list(row.values()))
     db.commit()
     if backup["state"]:
         state.write_text(json.dumps(backup["state"]))
@@ -1411,7 +1404,7 @@ if action == "undo":
     sys.exit(0)
 
 meta = json.loads(state.read_text()) if state.exists() else {}
-backup = dict(streams={}, added=[], removed=[], state=meta.copy())
+backup = dict(streams={}, state=meta.copy())
 def inbound(query, args):
     rows = db.execute("SELECT id, stream_settings FROM inbounds WHERE "+query, args).fetchall()
     if len(rows) != 1:
@@ -1419,16 +1412,6 @@ def inbound(query, args):
     i, raw = rows[0]
     backup["streams"][i] = json.loads(raw)
     return i, json.loads(raw)
-
-def add_host(i,remark,port):
-    group = secrets.token_hex(8)
-    meta[str(i)] = group
-    backup["added"].append(group)
-    tls = remark=="xhttp-tls"
-    insert(dict(inbound_id=i, group_id=group, remark=f"{remark} {name}",
-                address=name, port=port, sni=name, security="tls" if tls else "same",
-                host_header=name if tls else "", alpn='["h2","http/1.1"]' if tls else "[]",
-                fingerprint="firefox" if tls else "", snis="[]", pinned_peer_cert_sha256="[]"))
 
 query = "port=? AND listen='127.0.0.1' AND protocol='vless'"
 rid, stream = inbound(query, (8443,))
@@ -1438,18 +1421,23 @@ if main not in names or xhttp["xhttpSettings"]["host"] != main:
     sys.exit("Проверьте домен и настройки штатных входов.")
 cert = f"{root}/acme/live/{name}/fullchain.pem"
 if action in ("check","add"):
-    if name in names or db.execute("SELECT 1 FROM hosts WHERE address=? OR sni=?", (name,name)).fetchone():
-        sys.exit("Имя уже используется в панели.")
+    if name in names:
+        sys.exit("Имя уже используется в REALITY.")
     if action == "check":
         sys.exit(0)
     names.append(name)
     update(rid,stream)
-    add_host(rid,"tcp-reality",443)
-    add_host(xid,"xhttp-tls",443)
-elif action == "hy2":
-    # 3x-ui exports tlsSettings.serverName for every HY2 host on an inbound.
-    # Give this name its own inbound; leave the original UDP port and SNI alone.
-    if len(meta) != 2:
+    meta = {"hy2": None}
+else:
+    # Older state mapped inbound IDs to generated host groups. Ignore the groups.
+    if "hy2" not in meta:
+        legacy = [int(k) for k in meta if int(k) not in (rid,xid)]
+        if len(legacy) > 1:
+            sys.exit("Не удалось определить дополнительный вход Hysteria 2.")
+        meta = {"hy2": next(iter(legacy), None)}
+
+if action == "hy2":
+    if meta["hy2"] is not None:
         sys.exit("Hysteria 2 уже настроена для этого имени.")
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='client_inbounds'").fetchone():
         sys.exit("Для Hysteria 2 требуется версия панели с общей таблицей клиентов.")
@@ -1459,7 +1447,7 @@ elif action == "hy2":
         sys.exit("Нужен штатный TLS-сертификат Hysteria 2.")
     tls["serverName"] = name
     tls["certificates"][0].update(certificateFile=cert,keyFile=cert.replace("/fullchain.pem","/privkey.pem"),oneTimeLoading=False)
-    local = int(sys.argv[7])
+    local = int(local)
     if db.execute("SELECT 1 FROM inbounds WHERE port=?", (local,)).fetchone():
         sys.exit("Порт уже используется панелью.")
     hid = db.execute("""INSERT INTO inbounds(user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,settings,stream_settings,tag,sniffing)
@@ -1467,28 +1455,22 @@ elif action == "hy2":
         ("hy2 "+name,local,json.dumps(hy),"inbound-"+str(local),src)).lastrowid
     backup["new_inbound"] = hid
     db.execute("INSERT INTO client_inbounds(client_id,inbound_id) SELECT client_id,? FROM client_inbounds WHERE inbound_id=?", (hid,src))
-    add_host(hid,"hy2",int(port))
-else:
+    meta["hy2"] = hid
+elif action == "remove":
     if name in names:
         names.remove(name)
     update(rid,stream)
-    for key,group in meta.items():
-        i = int(key)
-        where = " WHERE inbound_id=? AND group_id=? AND address=?"
-        args = (i,group,name)
-        backup["removed"].extend(dict(h) for h in db.execute("SELECT * FROM hosts"+where,args))
-        db.execute("DELETE FROM hosts"+where,args)
-        if i not in (rid,xid):
-            row = db.execute("SELECT * FROM inbounds WHERE id=?", (i,)).fetchone()
-            if row is None:
-                continue
-            if (row["protocol"]!="hysteria" or json.loads(row["stream_settings"])["tlsSettings"]["serverName"]!=name
-                or db.execute("SELECT 1 FROM hosts WHERE inbound_id=?", (i,)).fetchone()):
-                sys.exit("Проверьте изменения во входе Hysteria 2 перед удалением.")
-            backup["deleted"] = {"inbounds":[dict(row)]}
-            backup["deleted"]["client_inbounds"] = [dict(r) for r in db.execute("SELECT * FROM client_inbounds WHERE inbound_id=?", (i,))]
-            db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
-            db.execute("DELETE FROM inbounds WHERE id=?", (i,))
+    i = meta["hy2"]
+    row = db.execute("SELECT * FROM inbounds WHERE id=?", (i,)).fetchone()
+    if row is not None:
+        if row["protocol"]!="hysteria" or json.loads(row["stream_settings"])["tlsSettings"]["serverName"]!=name:
+            sys.exit("Проверьте изменения во входе Hysteria 2 перед удалением.")
+        if db.execute("SELECT 1 FROM hosts WHERE inbound_id=?", (i,)).fetchone():
+            sys.exit("Сначала отвяжите хосты от дополнительного входа Hysteria 2 в панели.")
+        backup["deleted"] = {"inbounds":[dict(row)]}
+        backup["deleted"]["client_inbounds"] = [dict(r) for r in db.execute("SELECT * FROM client_inbounds WHERE inbound_id=?", (i,))]
+        db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
+        db.execute("DELETE FROM inbounds WHERE id=?", (i,))
 undo.write_text(json.dumps(backup))
 db.commit()
 state.write_text(json.dumps(meta))
@@ -1588,7 +1570,7 @@ domain_udp_ok() {
 }
 
 edit_domain() {
-    local action=$1 main name site state probe='' token lineage udp_port=0 udp_local=0
+    local action=$1 main name site state probe='' token lineage udp_local=0
     panel_installed || die 'Выполните это действие на конечном VPS с панелью 3x-ui-auto.'
     main=$(edge_panel_sni)
     domain_ok "$main" || die 'Не удалось определить основной домен.'
@@ -1603,11 +1585,9 @@ edit_domain() {
     if [[ $action == hy2 ]]; then
         [[ -s $state && -f $site && -s $lineage/fullchain.pem ]] || die 'Сначала добавьте домен подключения.'
         echo 'Будет создан отдельный вход со списком текущих клиентов Hysteria 2. Для него нужен отдельный UDP-прокид.'
-        ask 'Публичный UDP-порт входного VPS: ' port_ok
-        udp_port=$value
         ask 'Новый свободный UDP-порт инбаунда на этом VPS: ' domain_udp_ok
         udp_local=$value
-        echo "Добавить Hysteria 2 для $name на UDP $udp_port → инбаунд $udp_local? Xray перезапустится."
+        echo "Добавить Hysteria 2 для $name на локальном UDP-порту $udp_local? Xray перезапустится."
         read -rp '1) Продолжить  0) Отмена: ' value
         [[ $value == 1 ]] || return 0
         cp -p "$site" "$tmp/old"
@@ -1616,7 +1596,7 @@ edit_domain() {
         domain_restart || die 'Не запустились входы Xray.'
         [[ -n $(ss -Hlun "sport = :$udp_local") ]] || die 'Не запустился вход Hysteria 2.'
         rollback=()
-        echo "Добавьте UDP-приём на отдельный порт → $udp_local и направьте на него UDP $udp_port входного VPS."
+        echo "Добавьте UDP-приём на отдельный порт → $udp_local. В хосте вручную укажите $name и публичный UDP-порт прокида."
         echo 'Новых клиентов привязывайте к этому входу в панели.'
         return
     fi
@@ -1632,7 +1612,7 @@ edit_domain() {
                 fi
             done
         fi
-        echo "Удалить $name, его хосты, дополнительный вход Hysteria 2 (если есть) и сертификат? Xray перезапустится."
+        echo "Удалить $name, дополнительный вход Hysteria 2 (если есть) и сертификат? Хосты останутся в панели. Xray перезапустится."
         read -rp '1) Удалить  0) Отмена: ' value
         [[ $value == 1 ]] || return 0
         cp -p "$site" "$tmp/old"
@@ -1657,7 +1637,7 @@ edit_domain() {
     if [[ -n $(edge_routes | awk -v d="$name" '$3==d {print $3}') ]]; then
         die 'Это имя используется как адрес назначения прокида. Выберите другое имя.'
     fi
-    echo "Будут добавлены TLS, SNI и два хоста для $name. Xray кратковременно перезапустится."
+    echo "Будут настроены TLS и SNI для $name. Хосты настройте вручную. Xray кратковременно перезапустится."
     read -rp '1) Продолжить  0) Отмена: ' value
     [[ $value == 1 ]] || return 0
     install -d -m 0700 "$domain_root"
@@ -1686,7 +1666,7 @@ edit_domain() {
     domain_db add
     domain_restart || die 'Не запустились входы Xray.'
     rollback=()
-    echo "Готово. Адрес и SNI — $name, порт 443. Автопродление включено."
+    echo "Автопродление включено. В хостах укажите адрес и SNI $name, порт 443. Для XHTTP укажите также Host $name."
 }
 
 domain_menu() {
