@@ -16,7 +16,12 @@ INSERT INTO inbounds (port,listen,protocol,enable,stream_settings) VALUES
 (8443,'127.0.0.1','vless',1,'{"realitySettings":{"serverNames":["origin.example.org"]}}'),
 (10080,'127.0.0.1','vless',1,'{"xhttpSettings":{"host":"origin.example.org"}}'),
 (30000,'','hysteria',1,'{"tlsSettings":{"serverName":"origin.example.org","certificates":[{"certificateFile":"/root/cert/origin.example.org/fullchain.pem"}]}}');
+UPDATE inbounds SET settings='{"version":2,"clients":[{"email":"original"}]}' WHERE id=3;
 INSERT INTO client_inbounds VALUES (9,3);
+CREATE TRIGGER no_client_add BEFORE INSERT ON client_inbounds BEGIN SELECT RAISE(ABORT,'client insert'); END;
+CREATE TRIGGER no_client_edit BEFORE UPDATE ON client_inbounds BEGIN SELECT RAISE(ABORT,'client update'); END;
+CREATE TRIGGER no_client_delete BEFORE DELETE ON client_inbounds BEGIN SELECT RAISE(ABORT,'client delete'); END;
+CREATE TRIGGER no_other_changes BEFORE UPDATE ON inbounds WHEN OLD.id != 1 BEGIN SELECT RAISE(ABORT,'unrelated inbound'); END;
 INSERT INTO hosts(inbound_id,group_id,address) VALUES (1,'initial','origin.example.org');
 INSERT INTO hosts(inbound_id,group_id,address,sni) VALUES (2,'manual','relay.example.org','relay.example.org');
 CREATE TRIGGER no_add BEFORE INSERT ON hosts BEGIN SELECT RAISE(ABORT,'host insert'); END;
@@ -32,7 +37,9 @@ domain_db check
 domain_db add
 domain_db hy2
 [[ $(db "SELECT json_extract(stream_settings,'$.tlsSettings.serverName') FROM inbounds WHERE port=$udp_local") == "$name" ]]
-[[ $(db 'SELECT COUNT(*) FROM client_inbounds WHERE client_id=9') == 2 ]]
+[[ $(db 'SELECT COUNT(*) FROM client_inbounds WHERE client_id=9') == 1 ]]
+[[ $(db "SELECT json_array_length(settings,'$.clients') FROM inbounds WHERE port=$udp_local") == 0 ]]
+[[ $(db "SELECT json_array_length(settings,'$.clients') FROM inbounds WHERE id=3") == 1 ]]
 domain_db undo
 [[ $(db 'SELECT COUNT(*) FROM inbounds') == 3 ]]
 domain_db hy2
@@ -40,11 +47,14 @@ domain_db remove
 [[ $(db 'SELECT COUNT(*) FROM inbounds') == 3 ]]
 [[ $(db "SELECT json_array_length(stream_settings,'$.realitySettings.serverNames') FROM inbounds WHERE port=8443") == 1 ]]
 domain_db undo
-[[ $(db 'SELECT COUNT(*) FROM client_inbounds') == 2 ]]
+[[ $(db 'SELECT COUNT(*) FROM client_inbounds') == 1 ]]
 # Pre-migration IDs and groups must never be used to delete existing hosts.
 echo '{"1":"initial","2":"manual","4":"other"}' > "$tmp/$name.json"
 domain_db remove
 domain_db undo
+db "DROP TRIGGER no_client_add; INSERT INTO client_inbounds VALUES (10,4);"
+if domain_db remove 2>/dev/null; then exit 1; fi
+[[ $(db "SELECT json_array_length(stream_settings,'$.realitySettings.serverNames') FROM inbounds WHERE port=8443") == 2 ]]
 db "DROP TRIGGER no_add; INSERT INTO hosts(inbound_id,group_id,address) VALUES (4,'other','$name');"
 if domain_db remove 2>/dev/null; then exit 1; fi
 [[ $(db 'SELECT COUNT(*) FROM inbounds') == 4 ]]

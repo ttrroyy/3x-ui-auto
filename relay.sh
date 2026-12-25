@@ -220,6 +220,13 @@ edge_panel_sni() {
 edge_port_ok() {
     port_ok "$1" || return 1
     available_for_tcp "$1" || return 1
+    # Certbot can temporarily stop nginx. A quiet socket is still owned by the panel.
+    if panel_installed; then
+        case $1 in
+            80|7443|8443|10080) return 1 ;;
+            443) ss -Hltnp 'sport = :443' | grep -q '"nginx"' || return 1 ;;
+        esac
+    fi
     [[ -z $(listener "$1") ]] || grep -q "^$1 " <<< "$routes" ||
         { [[ $1 == 443 && -f $stream/stream.conf && -n $(edge_panel_sni) ]] &&
           ss -Hltnp 'sport = :443' | grep -q '"nginx"'; }
@@ -344,7 +351,7 @@ edge_cert() {
     [[ -s $cert_dir/$name.pem && ! -s $lineage/fullchain.pem ]] && return 0
     require_packages certbot
     if [[ ! -s $lineage/fullchain.pem ]]; then
-        [[ -z $(listener 80) ]] || die 'TCP-порт 80 занят. Освободите его для HTTP-01 или используйте готовый PEM.'
+        [[ -z $(listener 80) ]] || die 'TCP-порт 80 занят. Для HTTPS-подписки нужен свободный порт 80 или готовый PEM. Не останавливайте nginx панели.'
     fi
     if panel_installed; then allow_port 80/tcp xa-panel-web-80; else allow_port 80/tcp xa-edge-acme; fi
     if [[ ! -s $lineage/fullchain.pem ]]; then
@@ -809,7 +816,7 @@ rollback_edge_udp() {
 }
 
 udp_edge_port_ok() {
-    port_ok "$1" && { [[ -f $NFT_RELAY/edge-udp-$1.nft ]] || [[ -z $(ss -Hlun "sport = :$1") ]]; }
+    port_ok "$1" && [[ ! -f $NFT_RELAY/receive-udp-$1.nft ]] && { [[ -f $NFT_RELAY/edge-udp-$1.nft ]] || [[ -z $(ss -Hlun "sport = :$1") ]]; }
 }
 
 edit_edge_udp() {
@@ -977,7 +984,7 @@ migrate_panel_firewall() {
     if [[ -f $CONFIG || -f $UNIT_PATH ]] || nft list table inet xa_host >/dev/null 2>&1 ||
         ! LC_ALL=C ufw status | grep -Fx 'Status: active' >/dev/null; then
         local udp
-        udp=$(sqlite3 /etc/x-ui/x-ui.db "SELECT DISTINCT port FROM inbounds WHERE enable AND protocol = 'hysteria' ORDER BY port;" | paste -sd, -)
+        udp=$(sqlite3 /etc/x-ui/x-ui.db "SELECT DISTINCT port FROM inbounds WHERE enable AND protocol = 'hysteria' AND instr(stream_settings, '$domain_root/acme/live/')=0 ORDER BY port;" | paste -sd, -)
         install_firewall "$udp"
     fi
     if ! cmp -s "$helper" /usr/local/lib/3x-ui-auto/firewall.sh; then
@@ -1132,10 +1139,12 @@ EOF
 }
 
 udp_receive_port_ok() {
-    port_ok "$1" && ss -Hlun "sport = :$1" | awk '$4 !~ /^(127\.|\[::1\]:)/ {ok=1} END {exit !ok}'
+    port_ok "$1" &&
+        [[ $(sqlite3 /etc/x-ui/x-ui.db "SELECT count(*) FROM inbounds WHERE protocol='hysteria' AND enable=1 AND port=$1") == 1 ]] &&
+        ss -Hlun "sport = :$1" | awk '$4 !~ /^(127\.|\[::1\]:)/ {ok=1} END {exit !ok}'
 }
 udp_free_port_ok() {
-    port_ok "$1" && ! ssh_ports | grep -Fx "$1" >/dev/null &&
+    port_ok "$1" && [[ ! -f $NFT_RELAY/edge-udp-$1.nft ]] && ! ssh_ports | grep -Fx "$1" >/dev/null &&
         { [[ -f $NFT_RELAY/receive-udp-$1.nft ]] || [[ -z $(ss -Hlun "sport = :$1") ]]; }
 }
 
@@ -1296,7 +1305,10 @@ add_edge_domain() {
     ask 'Номер маршрута: ' route_index_ok
     row=${choices[value-1]}
     read -r port old host target mode <<< "$row"
-    if (( shared_443 )); then panel_sni=$(edge_panel_sni); fi
+    if (( shared_443 )); then
+        panel_sni=$(edge_panel_sni)
+        domain_ok "$panel_sni" || die 'Не удалось определить SNI панели nginx.'
+    fi
     if [[ -z $(listener 80) ]]; then
         echo 'Для выпуска и продления нужен HTTP-редирект с 80 на HTTPS 443 на входном VPS.'
         echo 'Без панели настройте редирект в меню прокидов через 4 → 1.'
@@ -1385,17 +1397,34 @@ db.execute("BEGIN IMMEDIATE")
 def update(i, stream):
     db.execute("UPDATE inbounds SET stream_settings=? WHERE id=?", (json.dumps(stream),i))
 
+def remove_empty_hy2(i):
+    row = db.execute("SELECT * FROM inbounds WHERE id=?", (i,)).fetchone()
+    if row is None:
+        return None
+    if row["protocol"] != "hysteria":
+        sys.exit("ID дополнительного входа уже используется другим протоколом.")
+    tls = json.loads(row["stream_settings"])["tlsSettings"]
+    if tls.get("serverName") != name or not any(c.get("certificateFile")==cert for c in tls["certificates"]):
+        sys.exit("Проверьте изменения во входе Hysteria 2 перед удалением.")
+    if db.execute("SELECT 1 FROM hosts WHERE inbound_id=?", (i,)).fetchone():
+        sys.exit("Сначала отвяжите хосты от дополнительного входа Hysteria 2 в панели.")
+    if (json.loads(row["settings"]).get("clients") or
+            db.execute("SELECT 1 FROM client_inbounds WHERE inbound_id=?", (i,)).fetchone()):
+        sys.exit("Сначала отвяжите клиентов от дополнительного входа Hysteria 2 в панели.")
+    db.execute("DELETE FROM inbounds WHERE id=?", (i,))
+    return dict(row)
+
+cert = f"{root}/acme/live/{name}/fullchain.pem"
 if action == "undo":
     backup = json.loads(undo.read_text())
-    for i,stream in backup["streams"].items():
-        update(i,stream)
     if "new_inbound" in backup:
-        i = backup["new_inbound"]
-        db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
-        db.execute("DELETE FROM inbounds WHERE id=?", (i,))
-    for table,rows in backup.get("deleted", {}).items():
-        for row in rows:
-            db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?'*len(row))})", list(row.values()))
+        remove_empty_hy2(backup["new_inbound"])
+    if backup.get("deleted"):
+        row = backup["deleted"]
+        db.execute(f"INSERT INTO inbounds ({','.join(row)}) VALUES ({','.join('?'*len(row))})", list(row.values()))
+    if "reality" in backup:
+        i, raw = backup["reality"]
+        db.execute("UPDATE inbounds SET stream_settings=? WHERE id=?", (raw,i))
     db.commit()
     if backup["state"]:
         state.write_text(json.dumps(backup["state"]))
@@ -1404,28 +1433,27 @@ if action == "undo":
     sys.exit(0)
 
 meta = json.loads(state.read_text()) if state.exists() else {}
-backup = dict(streams={}, state=meta.copy())
+backup = dict(state=meta.copy())
 def inbound(query, args):
     rows = db.execute("SELECT id, stream_settings FROM inbounds WHERE "+query, args).fetchall()
     if len(rows) != 1:
         sys.exit("Проверьте штатные входы панели. Для Hysteria 2 нужен один включённый вход.")
     i, raw = rows[0]
-    backup["streams"][i] = json.loads(raw)
-    return i, json.loads(raw)
+    return i, json.loads(raw), raw
 
 query = "port=? AND listen='127.0.0.1' AND protocol='vless'"
-rid, stream = inbound(query, (8443,))
-xid, xhttp = inbound(query, (10080,))
+rid, stream, original = inbound(query, (8443,))
+xid, xhttp, _ = inbound(query, (10080,))
 names = stream["realitySettings"]["serverNames"]
 if main not in names or xhttp["xhttpSettings"]["host"] != main:
     sys.exit("Проверьте домен и настройки штатных входов.")
-cert = f"{root}/acme/live/{name}/fullchain.pem"
 if action in ("check","add"):
     if name in names:
         sys.exit("Имя уже используется в REALITY.")
     if action == "check":
         sys.exit(0)
     names.append(name)
+    backup["reality"] = [rid, original]
     update(rid,stream)
     meta = {"hy2": None}
 else:
@@ -1441,7 +1469,7 @@ if action == "hy2":
         sys.exit("Hysteria 2 уже настроена для этого имени.")
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='client_inbounds'").fetchone():
         sys.exit("Для Hysteria 2 требуется версия панели с общей таблицей клиентов.")
-    src, hy = inbound("protocol='hysteria' AND enable=1 AND json_extract(stream_settings,'$.tlsSettings.serverName')=?", (main,))
+    src, hy, _ = inbound("protocol='hysteria' AND enable=1 AND json_extract(stream_settings,'$.tlsSettings.serverName')=?", (main,))
     tls = hy["tlsSettings"]
     if len(tls["certificates"]) != 1 or tls["certificates"][0].get("certificateFile") != f"/root/cert/{main}/fullchain.pem":
         sys.exit("Нужен штатный TLS-сертификат Hysteria 2.")
@@ -1451,26 +1479,17 @@ if action == "hy2":
     if db.execute("SELECT 1 FROM inbounds WHERE port=?", (local,)).fetchone():
         sys.exit("Порт уже используется панелью.")
     hid = db.execute("""INSERT INTO inbounds(user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,settings,stream_settings,tag,sniffing)
-        SELECT user_id,0,0,0,?,1,0,listen,?,protocol,settings,?,?,sniffing FROM inbounds WHERE id=?""",
+        SELECT user_id,0,0,0,?,1,0,listen,?,protocol,json_set(settings,'$.clients',json('[]')),?,?,sniffing FROM inbounds WHERE id=?""",
         ("hy2 "+name,local,json.dumps(hy),"inbound-"+str(local),src)).lastrowid
     backup["new_inbound"] = hid
-    db.execute("INSERT INTO client_inbounds(client_id,inbound_id) SELECT client_id,? FROM client_inbounds WHERE inbound_id=?", (hid,src))
     meta["hy2"] = hid
 elif action == "remove":
     if name in names:
         names.remove(name)
+    backup["reality"] = [rid, original]
     update(rid,stream)
-    i = meta["hy2"]
-    row = db.execute("SELECT * FROM inbounds WHERE id=?", (i,)).fetchone()
-    if row is not None:
-        if row["protocol"]!="hysteria" or json.loads(row["stream_settings"])["tlsSettings"]["serverName"]!=name:
-            sys.exit("Проверьте изменения во входе Hysteria 2 перед удалением.")
-        if db.execute("SELECT 1 FROM hosts WHERE inbound_id=?", (i,)).fetchone():
-            sys.exit("Сначала отвяжите хосты от дополнительного входа Hysteria 2 в панели.")
-        backup["deleted"] = {"inbounds":[dict(row)]}
-        backup["deleted"]["client_inbounds"] = [dict(r) for r in db.execute("SELECT * FROM client_inbounds WHERE inbound_id=?", (i,))]
-        db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
-        db.execute("DELETE FROM inbounds WHERE id=?", (i,))
+    if meta["hy2"] is not None:
+        backup["deleted"] = remove_empty_hy2(meta["hy2"])
 undo.write_text(json.dumps(backup))
 db.commit()
 state.write_text(json.dumps(meta))
@@ -1572,6 +1591,8 @@ domain_udp_ok() {
 edit_domain() {
     local action=$1 main name site state probe='' token lineage udp_local=0
     panel_installed || die 'Выполните это действие на конечном VPS с панелью 3x-ui-auto.'
+    systemctl is-active --quiet x-ui && systemctl is-active --quiet nginx ||
+        die 'Сначала проверьте работу x-ui и nginx. Изменений нет.'
     main=$(edge_panel_sni)
     domain_ok "$main" || die 'Не удалось определить основной домен.'
     ask 'Домен подключения без порта и пути: ' domain_ok
@@ -1584,7 +1605,7 @@ edit_domain() {
     tmp=$(mktemp -d)
     if [[ $action == hy2 ]]; then
         [[ -s $state && -f $site && -s $lineage/fullchain.pem ]] || die 'Сначала добавьте домен подключения.'
-        echo 'Будет создан отдельный вход со списком текущих клиентов Hysteria 2. Для него нужен отдельный UDP-прокид.'
+        echo 'Будет создан пустой вход Hysteria 2. Для него нужен отдельный UDP-прокид.'
         ask 'Новый свободный UDP-порт инбаунда на этом VPS: ' domain_udp_ok
         udp_local=$value
         echo "Добавить Hysteria 2 для $name на локальном UDP-порту $udp_local? Xray перезапустится."
@@ -1597,7 +1618,7 @@ edit_domain() {
         [[ -n $(ss -Hlun "sport = :$udp_local") ]] || die 'Не запустился вход Hysteria 2.'
         rollback=()
         echo "Добавьте UDP-приём на отдельный порт → $udp_local. В хосте вручную укажите $name и публичный UDP-порт прокида."
-        echo 'Новых клиентов привязывайте к этому входу в панели.'
+        echo 'Хост и привязки клиентов настройте вручную в панели.'
         return
     fi
     if [[ $action == remove ]]; then
