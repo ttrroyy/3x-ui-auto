@@ -16,7 +16,7 @@ BACKUP_PATHS=(
     /etc/nginx /etc/x-ui /etc/default/x-ui /etc/fail2ban /etc/cron.d
     /usr/local/x-ui /usr/bin/x-ui /usr/local/lib/3x-ui-auto /usr/local/sbin/xa-apply-qdisc
     /etc/letsencrypt /var/lib/letsencrypt /root/cert
-    /var/www/html /var/www/3x-ui-auto-cover /var/www/subpage
+    /var/www/html /var/www/3x-ui-auto-cover /var/www/subpage /var/www/xa-acme
     /opt/AdGuardHome /root/.3x-ui-auto-adguard-info
     /var/lib/3x-ui-auto /etc/3x-ui-auto
     /etc/sysctl.conf /etc/sysctl.d/99-bbr-x-ui.conf /etc/sysctl.d/99-zz-3x-ui-auto-tuning.conf
@@ -25,13 +25,13 @@ BACKUP_PATHS=(
 )
 
 SYSTEMD_UNITS=(
-    x-ui.service xa-clash-sub.service AdGuardHome.service
+    x-ui.service xa-clash-sub.service AdGuardHome.service xa-domains-renew.service xa-domains-renew.timer
     xa-apply-qdisc.service xa-qdisc-sync.service xa-qdisc-sync.path
     xa-log-policy.service xa-log-policy.timer xa-geo-update.service xa-geo-update.timer
     3x-ui-auto-firewall.service 3x-ui-auto-relay-nft.service 3x-ui-guard.service 3x-ui-guard-dpi.service 3x-ui-guard-tick.service 3x-ui-guard-tick.timer
 )
 # Services whose enabled/active state is recorded and replayed, in start order.
-SERVICES=(3x-ui-auto-firewall x-ui nginx xa-clash-sub AdGuardHome fail2ban xa-apply-qdisc xa-qdisc-sync.path xa-log-policy.timer xa-geo-update.timer
+SERVICES=(3x-ui-auto-firewall x-ui nginx xa-domains-renew.timer xa-clash-sub AdGuardHome fail2ban xa-apply-qdisc xa-qdisc-sync.path xa-log-policy.timer xa-geo-update.timer
           3x-ui-guard 3x-ui-guard-dpi 3x-ui-guard-tick.timer)
 # Reverse tunnels made by relay.sh receive → ssh.
 for path in /etc/systemd/system/xa-tunnel-*.service; do

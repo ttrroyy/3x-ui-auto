@@ -123,13 +123,13 @@ receive_port_ok() {
 [[ $EUID == 0 ]] || die 'Запустите скрипт от root.'
 role=${1:-}
 if [[ -z $role ]]; then
-    printf '\n1) Настроить прокиды\n2) Настроить приёмы\n3) Показать все маршруты и туннели\n'
-    read -rp 'Выбор [1–3]: ' role
-    case $role in 1) role=edge ;; 2) role=receive ;; 3) role=status ;; esac
+    printf '\n1) Настроить прокиды\n2) Настроить приёмы\n3) Показать все маршруты и туннели\n4) Домены подключения\n'
+    read -rp 'Выбор [1–4]: ' role
+    case $role in 1) role=edge ;; 2) role=receive ;; 3) role=status ;; 4) role=domains ;; esac
 fi
 case $role in
-    edge|receive|status|ssh-key|attach-panel-443|release-panel-443) ;;
-    *) die "Использование: bash $0 [edge|receive|status|ssh-key]" ;;
+    edge|receive|domains|status|ssh-key|attach-panel-443|release-panel-443) ;;
+    *) die "Использование: bash $0 [edge|receive|domains|status|ssh-key]" ;;
 esac
 exec 9>/run/3x-ui-auto-relay.lock
 flock -n 9 || die 'Настройка прокидов уже запущена.'
@@ -566,7 +566,7 @@ edit_internal_tunnel() {
 }
 
 edit_edge() {
-    local action=$1 kind=${2:-tcp} port name host target mode prior existing_port changed=0 peer= key=
+    local action=$1 kind=${2:-tcp} port name host target mode prior existing_port peer= key=
     local panel_sni nginx_route=0
     require_packages iproute2
     if [[ $kind == ssh ]]; then
@@ -599,6 +599,9 @@ edit_edge() {
     fi
     name=$value
     prior=$(awk -v port="$port" -v name="$name" '$1==port && $2==name {print; exit}' <<< "$routes")
+    if [[ $action == add && $port == 443 && -f /etc/nginx/sites-enabled/zz-xa-$name.conf ]]; then
+        die 'Этот домен уже используется локальным входом.'
+    fi
     if [[ $action == add && $kind == ssh ]]; then
         if [[ -n $prior ]]; then
             echo 'Маршрут с этим портом и SNI уже есть. Удалите его перед заменой.'
@@ -652,6 +655,13 @@ edit_edge() {
         fi
     fi
 
+    commit_edge "$action" "$port" "$name" "$host" "$target" "$mode" "$existing_port" "$nginx_route" "$peer" "$key"
+}
+
+commit_edge() {
+    local action=$1 port=$2 name=$3 host=$4 target=$5 mode=$6 existing_port=$7 nginx_route=$8 peer=$9 key=${10}
+    local changed=0 prior
+    prior=$(awk -v port="$port" -v name="$name" '$1==port && $2==name {print; exit}' <<< "$routes")
     require_packages haproxy ufw ca-certificates
     tmp=$(mktemp -d /etc/haproxy/.xa-relay.XXXXXXXX)
     cp -p -- "$cfg" "$tmp/previous"
@@ -681,7 +691,14 @@ edit_edge() {
     fi
     rollback=(rollback_edge "$port" "$existing_port")
     if [[ $action == add && $nginx_route == 0 ]]; then allow_port "$port/tcp" "xa-edge-$port"; fi
-    if [[ $mode == ssh ]]; then tunnel_key "$action" "$target" "$peer" "$key"; fi
+    # Several names may use one reverse listener. Only its last route owns cleanup.
+    if [[ $mode == ssh ]]; then
+        if [[ -n $key ]]; then
+            tunnel_key add "$target" "$peer" "$key"
+        elif [[ $action == delete ]] && ! awk -v t="$target" '$4==t && $5=="ssh" {used=1} END {exit !used}' "$tmp/routes"; then
+            tunnel_key delete "$target" "" ""
+        fi
+    fi
     if [[ $action == delete && $nginx_route == 1 ]]; then apply_edge_nginx; fi
     if ! cmp -s "$tmp/next" "$cfg"; then
         mv -f -- "$tmp/next" "$cfg"
@@ -705,7 +722,7 @@ edit_edge() {
     if [[ $mode == ssh ]]; then sync_relay_peers; fi
     if [[ $action == delete && $mode == https ]]; then drop_edge_cert "$name"; fi
     rollback=()
-    if [[ $action == add && $mode == ssh ]]; then
+    if [[ $action == add && $mode == ssh && -n $key ]]; then
         show_tunnel_details "$target"
     fi
 }
@@ -1152,6 +1169,11 @@ edit_receive_udp() {
     receive_prepare udp "$port" "$ip"
     if [[ $action == add ]]; then
         receive_udp_nft_rule "$port" "$ip" "$target" "$tmp/nft-next"
+        # A domain-specific inbound must only receive redirected packets.
+        if [[ -d $domain_root ]] && [[ $(sqlite3 /etc/x-ui/x-ui.db "SELECT count(*) FROM inbounds
+            WHERE protocol='hysteria' AND port=$target AND stream_settings LIKE '%$domain_root/acme/live/%'") == 1 ]]; then
+            printf 'add rule inet xa_relay input iifname != "lo" udp dport %s ct original proto-dst %s counter drop\n' "$target" "$target" >> "$tmp/nft-next"
+        fi
         commit_receive_nft "$nft_file"
     else
         delete_receive_firewall udp "$port" "$nft_file"
@@ -1257,7 +1279,445 @@ EOF
     echo 'Туннель подключён.'
 }
 
+# Additional names reuse a TCP backend, including its PROXY header and SSH key.
+route_index_ok() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= ${#choices[@]} )); }
+add_edge_domain() {
+    local choices=() name port old host target mode row panel_sni='' n=0
+    mapfile -t choices < <(awk '$1==443 && ($5=="proxy" || $5=="ssh")' <<< "$routes")
+    if (( ! ${#choices[@]} )); then
+        echo 'Сначала добавьте на 443 TCP-прокид с передачей IP клиента или обратный SSH-туннель.'
+        return
+    fi
+    echo 'Выберите маршрут для дополнительного домена на TCP 443'
+    for row in "${choices[@]}"; do
+        read -r port old host target mode <<< "$row"
+        printf '  %d) %s → %s:%s\n' "$((++n))" "$old" "$(endpoint_host "$host")" "$target"
+    done
+    ask 'Номер маршрута: ' route_index_ok
+    row=${choices[value-1]}
+    read -r port old host target mode <<< "$row"
+    if (( shared_443 )); then panel_sni=$(edge_panel_sni); fi
+    if [[ -z $(listener 80) ]]; then
+        echo 'Для выпуска и продления нужен HTTP-редирект с 80 на HTTPS 443 на входном VPS.'
+        echo 'Без панели настройте редирект в меню прокидов через 4 → 1.'
+    fi
+    ask 'Новый домен подключения (DNS на этот VPS): ' shared_sni_ok
+    name=$value
+    if awk -v d="$name" '$3==d {used=1} END {exit !used}' <<< "$routes"; then
+        die 'Домен назначения уже используется. Для подключения нужно отдельное имя.'
+    fi
+    if awk -v d="$name" '$1==443 && $2==d {used=1} END {exit !used}' <<< "$routes" ||
+        [[ -f /etc/nginx/sites-enabled/zz-xa-$name.conf ]]; then
+        echo 'Домен уже используется. Маршруты не изменены.'
+        return
+    fi
+    commit_edge add 443 "$name" "$host" "$target" "$mode" "$row" "$shared_443" '' ''
+    echo "Добавлен $name → $(endpoint_host "$host"):$target. Старый маршрут сохранён."
+    echo 'На конечном VPS выберите «Домены подключения» → 1 и введите тот же домен.'
+}
+
+edge_http01() {
+    local name file flag=/etc/nginx/conf.d/xa-acme
+    echo 'Проверка сертификатов на входном VPS · TCP 80'
+    echo '1) Добавить редирект  2) Удалить редирект  0) Назад'
+    read -rp '> ' value || return 0
+    local action=$value
+    [[ $action == [12] ]] || return 0
+    ask 'Домен маршрута на 443: ' domain_ok
+    name=$value
+    file=$flag-$name.conf
+    if [[ $action == 2 ]]; then
+        [[ -f $file ]] || { echo 'Отдельного редиректа для этого имени нет.'; return 0; }
+        rm -f -- "$file"
+        nginx -t
+        systemctl reload nginx
+        if ! compgen -G "$flag-*.conf" >/dev/null; then drop_ufw_rules xa-edge-http01; fi
+        return
+    fi
+    if panel_installed; then echo 'На этом VPS редирект уже настроен панелью.'; return 0; fi
+    awk -v d="$name" '$1==443 && $2==d && ($5=="proxy" || $5=="ssh") {ok=1} END {exit !ok}' <<< "$routes" ||
+        die 'Сначала добавьте прокид этого имени на 443.'
+    if awk '$5=="https" {used=1} END {exit !used}' <<< "$routes"; then
+        die 'TCP 80 нужен для продления HTTPS-подписки в режиме standalone. Редирект не добавлен.'
+    fi
+    if [[ -n $(listener 80) ]] && ! compgen -G "$flag-*.conf" >/dev/null; then
+        die 'TCP 80 уже занят. Проверьте действующий HTTP-редирект.'
+    fi
+    local fresh=0
+    if ! command -v nginx >/dev/null; then fresh=1; fi
+    require_packages nginx
+    if (( fresh )) && [[ $(readlink /etc/nginx/sites-enabled/default || :) == /etc/nginx/sites-available/default ]]; then
+        unlink /etc/nginx/sites-enabled/default
+    fi
+    if [[ ! -f $file ]]; then
+        cat > "$file" <<EOF
+server {
+    listen 80;
+    server_name $name;
+    if (\$host != "$name") { return 404; }
+    location ^~ /.well-known/acme-challenge/ { return 301 https://$name\$request_uri; }
+    location / { return 404; }
+}
+EOF
+        if ! nginx -t; then rm -f -- "$file"; die 'Ошибка проверки nginx.'; fi
+    fi
+    systemctl enable --now nginx
+    systemctl reload nginx
+    allow_port 80/tcp xa-edge-http01
+    echo "Настроен HTTP-01 для $name. Теперь добавьте домен на конечном VPS."
+}
+
+domain_root=/etc/3x-ui-auto/domains
+domain_web=/var/www/xa-acme
+domain_timer=xa-domains-renew
+
+# Record ownership separately so removal never deletes a manually created host.
+domain_db() {
+    python3 - "$1" "$name" "$main" "$tmp" "$domain_root" "${udp_port:-0}" "${udp_local:-0}" <<'PY'
+import json, pathlib, secrets, sqlite3, sys
+action, name, main, temp, root, port = sys.argv[1:7]
+state = pathlib.Path(root, name + ".json")
+undo = pathlib.Path(temp, "undo")
+db = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=rw", uri=True, timeout=10)
+db.row_factory = sqlite3.Row
+db.execute("BEGIN IMMEDIATE")
+
+def insert(host,table="hosts"):
+    db.execute(f"INSERT INTO {table} ({','.join(host)}) VALUES ({','.join('?'*len(host))})", list(host.values()))
+
+def update(i, stream):
+    db.execute("UPDATE inbounds SET stream_settings=? WHERE id=?", (json.dumps(stream),i))
+
+if action == "undo":
+    backup = json.loads(undo.read_text())
+    for i,stream in backup["streams"].items():
+        update(i,stream)
+    for group in backup["added"]:
+        db.execute("DELETE FROM hosts WHERE group_id=?", (group,))
+    if "new_inbound" in backup:
+        i = backup["new_inbound"]
+        db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
+        db.execute("DELETE FROM inbounds WHERE id=?", (i,))
+    for table,rows in backup.get("deleted", {}).items():
+        for row in rows:
+            insert(row,table)
+    for host in backup["removed"]:
+        insert(host)
+    db.commit()
+    if backup["state"]:
+        state.write_text(json.dumps(backup["state"]))
+    else:
+        state.unlink(missing_ok=True)
+    sys.exit(0)
+
+meta = json.loads(state.read_text()) if state.exists() else {}
+backup = dict(streams={}, added=[], removed=[], state=meta.copy())
+def inbound(query, args):
+    rows = db.execute("SELECT id, stream_settings FROM inbounds WHERE "+query, args).fetchall()
+    if len(rows) != 1:
+        sys.exit("Проверьте штатные входы панели. Для Hysteria 2 нужен один включённый вход.")
+    i, raw = rows[0]
+    backup["streams"][i] = json.loads(raw)
+    return i, json.loads(raw)
+
+def add_host(i,remark,port):
+    group = secrets.token_hex(8)
+    meta[str(i)] = group
+    backup["added"].append(group)
+    tls = remark=="xhttp-tls"
+    insert(dict(inbound_id=i, group_id=group, remark=f"{remark} {name}",
+                address=name, port=port, sni=name, security="tls" if tls else "same",
+                host_header=name if tls else "", alpn='["h2","http/1.1"]' if tls else "[]",
+                fingerprint="firefox" if tls else "", snis="[]", pinned_peer_cert_sha256="[]"))
+
+query = "port=? AND listen='127.0.0.1' AND protocol='vless'"
+rid, stream = inbound(query, (8443,))
+xid, xhttp = inbound(query, (10080,))
+names = stream["realitySettings"]["serverNames"]
+if main not in names or xhttp["xhttpSettings"]["host"] != main:
+    sys.exit("Проверьте домен и настройки штатных входов.")
+cert = f"{root}/acme/live/{name}/fullchain.pem"
+if action in ("check","add"):
+    if name in names or db.execute("SELECT 1 FROM hosts WHERE address=? OR sni=?", (name,name)).fetchone():
+        sys.exit("Имя уже используется в панели.")
+    if action == "check":
+        sys.exit(0)
+    names.append(name)
+    update(rid,stream)
+    add_host(rid,"tcp-reality",443)
+    add_host(xid,"xhttp-tls",443)
+elif action == "hy2":
+    # 3x-ui exports tlsSettings.serverName for every HY2 host on an inbound.
+    # Give this name its own inbound; leave the original UDP port and SNI alone.
+    if len(meta) != 2:
+        sys.exit("Hysteria 2 уже настроена для этого имени.")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='client_inbounds'").fetchone():
+        sys.exit("Для Hysteria 2 требуется версия панели с общей таблицей клиентов.")
+    src, hy = inbound("protocol='hysteria' AND enable=1 AND json_extract(stream_settings,'$.tlsSettings.serverName')=?", (main,))
+    tls = hy["tlsSettings"]
+    if len(tls["certificates"]) != 1 or tls["certificates"][0].get("certificateFile") != f"/root/cert/{main}/fullchain.pem":
+        sys.exit("Нужен штатный TLS-сертификат Hysteria 2.")
+    tls["serverName"] = name
+    tls["certificates"][0].update(certificateFile=cert,keyFile=cert.replace("/fullchain.pem","/privkey.pem"),oneTimeLoading=False)
+    local = int(sys.argv[7])
+    if db.execute("SELECT 1 FROM inbounds WHERE port=?", (local,)).fetchone():
+        sys.exit("Порт уже используется панелью.")
+    hid = db.execute("""INSERT INTO inbounds(user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,settings,stream_settings,tag,sniffing)
+        SELECT user_id,0,0,0,?,1,0,listen,?,protocol,settings,?,?,sniffing FROM inbounds WHERE id=?""",
+        ("hy2 "+name,local,json.dumps(hy),"inbound-"+str(local),src)).lastrowid
+    backup["new_inbound"] = hid
+    db.execute("INSERT INTO client_inbounds(client_id,inbound_id) SELECT client_id,? FROM client_inbounds WHERE inbound_id=?", (hid,src))
+    add_host(hid,"hy2",int(port))
+else:
+    if name in names:
+        names.remove(name)
+    update(rid,stream)
+    for key,group in meta.items():
+        i = int(key)
+        where = " WHERE inbound_id=? AND group_id=? AND address=?"
+        args = (i,group,name)
+        backup["removed"].extend(dict(h) for h in db.execute("SELECT * FROM hosts"+where,args))
+        db.execute("DELETE FROM hosts"+where,args)
+        if i not in (rid,xid):
+            row = db.execute("SELECT * FROM inbounds WHERE id=?", (i,)).fetchone()
+            if row is None:
+                continue
+            if (row["protocol"]!="hysteria" or json.loads(row["stream_settings"])["tlsSettings"]["serverName"]!=name
+                or db.execute("SELECT 1 FROM hosts WHERE inbound_id=?", (i,)).fetchone()):
+                sys.exit("Проверьте изменения во входе Hysteria 2 перед удалением.")
+            backup["deleted"] = {"inbounds":[dict(row)]}
+            backup["deleted"]["client_inbounds"] = [dict(r) for r in db.execute("SELECT * FROM client_inbounds WHERE inbound_id=?", (i,))]
+            db.execute("DELETE FROM client_inbounds WHERE inbound_id=?", (i,))
+            db.execute("DELETE FROM inbounds WHERE id=?", (i,))
+undo.write_text(json.dumps(backup))
+db.commit()
+state.write_text(json.dumps(meta))
+PY
+}
+
+domain_site() {
+    local lineage=$1
+    # Inherit the installed HTTP/2 syntax and the generated XHTTP path only.
+    {
+        echo 'server {'
+        grep -E '^    (listen 127\.0\.0\.1:7443 |http2 on;|http2_body_preread_size |client_body_buffer_size |root |index |real_ip_header |set_real_ip_from |ssl_protocols )' "/etc/nginx/sites-available/$main"
+        cat <<EOF
+    server_name $name;
+    server_tokens off;
+    absolute_redirect off;
+    ssl_certificate $lineage/fullchain.pem;
+    ssl_certificate_key $lineage/privkey.pem;
+    if (\$host != "$name") { return 444; }
+    if (\$ssl_server_name != "$name") { return 444; }
+    location ^~ /.well-known/acme-challenge/ { root $domain_web; try_files \$uri =404; }
+    location / { try_files \$uri \$uri/ =404; }
+EOF
+        sed -n '/^    #XHTTP:/,/^    }/p' /etc/nginx/snippets/includes.conf |
+            sed "s/grpc_set_header Host .*/grpc_set_header Host $main;/"
+        echo '}'
+    } > "$tmp/site"
+    grep -q 'grpc_pass grpc://127.0.0.1:10080;' "$tmp/site" || die 'Не найден штатный XHTTP.'
+    grep -q 'listen 127.0.0.1:7443 ' "$tmp/site" || die 'Не найден локальный TLS-вход.'
+    install -m 0644 "$tmp/site" "$site"
+    nginx -t && systemctl reload nginx || die 'Ошибка настройки nginx.'
+}
+
+# The panel renews standalone certificates with nginx stopped. Keep webroot
+# lineages separate: both the HTTP redirect and the TLS endpoint must stay up.
+domain_schedule() {
+    cat > "$domain_root/deploy" <<'HOOK'
+#!/bin/bash
+set -eu
+systemctl reload nginx
+# HY2 uses TLS directly in Xray. Reload its files after a successful renewal.
+if [[ $(sqlite3 /etc/x-ui/x-ui.db "SELECT count(*) FROM inbounds WHERE protocol='hysteria' AND instr(stream_settings, '$RENEWED_LINEAGE/fullchain.pem')>0") != 0 ]]; then
+    systemctl restart x-ui
+fi
+HOOK
+    chmod 0700 "$domain_root/deploy"
+    cat > "/etc/systemd/system/$domain_timer.service" <<EOF
+[Unit]
+Description=Renew connection domain certificates
+After=network-online.target nginx.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --config-dir $domain_root/acme --work-dir $domain_root/work --logs-dir $domain_root/log --deploy-hook $domain_root/deploy --quiet
+EOF
+    cat > "/etc/systemd/system/$domain_timer.timer" <<EOF
+[Unit]
+Description=Check connection domain certificates twice a day
+[Timer]
+OnCalendar=*-*-* 04,16:00:00
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$domain_timer.timer"
+}
+
+domain_restart() {
+    systemctl restart x-ui || return 1
+    for _ in {1..40}; do
+        if [[ $(listener 8443) == *127.0.0.1:8443* && $(listener 10080) == *127.0.0.1:10080* ]]; then return 0; fi
+        sleep .5
+    done
+    return 1
+}
+
+rollback_domain() {
+    local failed=0
+    if [[ -f $tmp/old ]]; then
+        cp -p "$tmp/old" "$site" || failed=1
+    else
+        rm -f -- "$site" || failed=1
+    fi
+    if [[ -n ${probe:-} ]]; then rm -f -- "$probe"; fi
+    nginx -t && systemctl reload nginx || failed=1
+    if [[ -f $tmp/undo ]]; then
+        domain_db undo && domain_restart || failed=1
+    fi
+
+    return "$failed"
+}
+
+domain_udp_ok() {
+    port_ok "$1" && (( $1 >= 1024 )) && [[ -z $(ss -Hlun "sport = :$1") && ! -e $NFT_RELAY/receive-udp-$1.nft && ! -e $NFT_RELAY/edge-udp-$1.nft ]] &&
+        ! ufw status | grep -Eq "^$1(/udp)?[[:space:]]"
+}
+
+edit_domain() {
+    local action=$1 main name site state probe='' token lineage udp_port=0 udp_local=0
+    panel_installed || die 'Выполните это действие на конечном VPS с панелью 3x-ui-auto.'
+    main=$(edge_panel_sni)
+    domain_ok "$main" || die 'Не удалось определить основной домен.'
+    ask 'Домен подключения без порта и пути: ' domain_ok
+    name=$value
+    [[ $name != "$main" ]] || die 'Основной домен изменять нельзя.'
+    site=/etc/nginx/sites-enabled/zz-xa-$name.conf
+    state=$domain_root/$name.json
+    lineage=$domain_root/acme/live/$name
+    local cert=(certbot --config-dir "$domain_root/acme" --work-dir "$domain_root/work" --logs-dir "$domain_root/log")
+    tmp=$(mktemp -d)
+    if [[ $action == hy2 ]]; then
+        [[ -s $state && -f $site && -s $lineage/fullchain.pem ]] || die 'Сначала добавьте домен подключения.'
+        echo 'Будет создан отдельный вход со списком текущих клиентов Hysteria 2. Для него нужен отдельный UDP-прокид.'
+        ask 'Публичный UDP-порт входного VPS: ' port_ok
+        udp_port=$value
+        ask 'Новый свободный UDP-порт инбаунда на этом VPS: ' domain_udp_ok
+        udp_local=$value
+        echo "Добавить Hysteria 2 для $name на UDP $udp_port → инбаунд $udp_local? Xray перезапустится."
+        read -rp '1) Продолжить  0) Отмена: ' value
+        [[ $value == 1 ]] || return 0
+        cp -p "$site" "$tmp/old"
+        rollback=(rollback_domain)
+        domain_db hy2
+        domain_restart || die 'Не запустились входы Xray.'
+        [[ -n $(ss -Hlun "sport = :$udp_local") ]] || die 'Не запустился вход Hysteria 2.'
+        rollback=()
+        echo "Добавьте UDP-приём на отдельный порт → $udp_local и направьте на него UDP $udp_port входного VPS."
+        echo 'Новых клиентов привязывайте к этому входу в панели.'
+        return
+    fi
+    if [[ $action == remove ]]; then
+        [[ -s $state && -f $site ]] || die 'Такого дополнительного домена нет.'
+        local target file
+        target=$(sqlite3 /etc/x-ui/x-ui.db "SELECT port FROM inbounds WHERE protocol='hysteria' AND stream_settings LIKE '%$lineage/fullchain.pem%'")
+        if [[ -n $target ]]; then
+            for file in "$NFT_RELAY"/receive-udp-*.nft; do
+                [[ -f $file ]] || continue
+                if awk -v t="$target" 'NR==1 {exit !($5==t)}' "$file"; then
+                    die "Сначала удалите UDP-приём для инбаунда $target в меню приёмов."
+                fi
+            done
+        fi
+        echo "Удалить $name, его хосты, дополнительный вход Hysteria 2 (если есть) и сертификат? Xray перезапустится."
+        read -rp '1) Удалить  0) Отмена: ' value
+        [[ $value == 1 ]] || return 0
+        cp -p "$site" "$tmp/old"
+        rollback=(rollback_domain)
+        rm -f -- "$site"
+        nginx -t
+        systemctl reload nginx
+        domain_db remove
+        domain_restart || die 'Не запустились входы Xray.'
+        rollback=()
+        rm -f -- "$state"
+        "${cert[@]}" delete --non-interactive --cert-name "$name"
+        if ! compgen -G "$domain_root/*.json" >/dev/null; then
+            systemctl disable --now "$domain_timer.timer"
+        fi
+        echo "Домен $name удалён. Прокиды на других VPS сохранены."
+        return
+    fi
+    [[ ! -e $state && ! -e $site && ! -L $site ]] || die 'Домен уже настроен.'
+    if edge_routes | awk -v d="$name" '$1==443 && $2==d {used=1} END {exit !used}'; then die 'Этот SNI уже пересылается на другой VPS.'; fi
+    domain_db check
+    if [[ -n $(edge_routes | awk -v d="$name" '$3==d {print $3}') ]]; then
+        die 'Это имя используется как адрес назначения прокида. Выберите другое имя.'
+    fi
+    echo "Будут добавлены TLS, SNI и два хоста для $name. Xray кратковременно перезапустится."
+    read -rp '1) Продолжить  0) Отмена: ' value
+    [[ $value == 1 ]] || return 0
+    install -d -m 0700 "$domain_root"
+    install -d -m 0755 "$domain_web" "$domain_web/.well-known" "$domain_web/.well-known/acme-challenge"
+    rollback=(rollback_domain)
+    domain_site "/etc/letsencrypt/live/$main"
+    token=$(openssl rand -hex 24)
+    probe=$domain_web/.well-known/acme-challenge/$token
+    printf '%s' "$token" > "$probe"
+    chmod 644 "$probe"
+    # The temporary vhost still has the panel certificate. Only probe a random
+    # public file here. The final TLS check below always validates the chain.
+    local url=http://$name/.well-known/acme-challenge/$token result=''
+    for _ in {1..4}; do
+        result=$(curl --noproxy '*' -ksL --proto-redir '=https' --max-time 8 "$url") || result=''
+        [[ $result == "$token" ]] && break
+        sleep 1
+    done
+    rm -f -- "$probe"
+    [[ $result == "$token" ]] || die 'Проверка HTTP-01 не прошла. Проверьте DNS, порты 80/443, SNI и приём на конечном VPS.'
+    "${cert[@]}" certonly --webroot -w "$domain_web" --non-interactive --agree-tos \
+        --register-unsafely-without-email --keep-until-expiring --cert-name "$name" -d "$name"
+    domain_site "$lineage"
+    curl --noproxy '*' -sS --retry 3 --retry-all-errors --max-time 12 "https://$name/" -o /dev/null
+    domain_schedule
+    domain_db add
+    domain_restart || die 'Не запустились входы Xray.'
+    rollback=()
+    echo "Готово. Адрес и SNI — $name, порт 443. Автопродление включено."
+}
+
+domain_menu() {
+    local file
+    while true; do
+        echo 'ДОМЕНЫ ПОДКЛЮЧЕНИЯ · конечный VPS'
+        if compgen -G "$domain_root/*.json" >/dev/null; then
+            if systemctl is-active --quiet "$domain_timer.timer"; then echo 'Автопродление включено'; else echo 'Автопродление не запущено'; fi
+        else
+            echo '  Список пуст.'
+        fi
+        for file in "$domain_root"/*.json; do
+            [[ -f $file ]] || continue
+            file=${file##*/}
+            printf '  %s  · сертификат до ' "${file%.json}"
+            openssl x509 -in "$domain_root/acme/live/${file%.json}/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2- || echo 'нет сертификата'
+        done
+        printf '1) Добавить домен  2) Удалить домен  3) Добавить Hysteria 2  0) Назад\n'
+        read -rp '> ' value || return 0
+        case $value in
+            1) edit_domain add ;;
+            2) edit_domain remove ;;
+            3) edit_domain hy2 ;;
+            0) return ;;
+        esac
+        if [[ -n $tmp ]]; then rm -r -- "$tmp"; tmp=; fi
+    done
+}
+
 case $role in
+    domains) domain_menu; exit ;;
     status) edge_status; receive_status; exit 0 ;;
     ssh-key) ensure_client_ssh_key; cat "$TUNNEL_DIR/id_ed25519.pub"; exit ;;
     attach-panel-443|release-panel-443) switch_panel_443; exit ;;
@@ -1265,10 +1725,14 @@ esac
 
 while true; do
     "${role}_status"
-    printf '\n1) Добавить  2) Удалить  0) Выход\n'
+    if [[ $role == edge ]]; then
+        printf '\n1) Добавить  2) Удалить  3) Добавить домен к маршруту\n4) HTTP-01 без панели  0) Выход\n'
+    else
+        printf '\n1) Добавить  2) Удалить  3) Домены подключения  0) Выход\n'
+    fi
     while true; do
         read -rp '> ' value || break 2
-        [[ $value == [012] ]] && break
+        [[ $value == [0123] || ( $role == edge && $value == 4 ) ]] && break
     done
     case $value in
         1|2)
@@ -1282,6 +1746,8 @@ while true; do
                 *) "edit_${role}_$value" "$action" ;;
             esac
             ;;
+        4) edge_http01 ;;
+        3) if [[ $role == edge ]]; then add_edge_domain; else domain_menu; fi ;;
         0) break ;;
     esac
     if [[ -n $tmp ]]; then rm -r -- "$tmp"; tmp=; fi

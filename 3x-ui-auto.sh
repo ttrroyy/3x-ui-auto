@@ -2348,6 +2348,19 @@ uninstall_xui() {
     msg_inf "Начинаю удаление 3x-ui..."
     run_log_policy remove || true
     cleanup_cover_site || return 1
+    if [[ -f /etc/systemd/system/xa-domains-renew.timer ]]; then
+        systemctl disable --now xa-domains-renew.timer || return 1
+        systemctl stop xa-domains-renew.service || return 1
+        rm -f /etc/systemd/system/xa-domains-renew.{service,timer} || return 1
+        # The panel database and its generated hosts are removed together.
+        # Keep the ACME account and valid certificates for re-adding names.
+        local alias_state alias_name
+        for alias_state in /etc/3x-ui-auto/domains/*.json; do
+            [[ -f $alias_state ]] || continue
+            alias_name=${alias_state##*/}
+            rm -f "/etc/nginx/sites-enabled/zz-xa-${alias_name%.json}.conf" "$alias_state" || return 1
+        done
+    fi
     systemctl stop x-ui nginx xa-clash-sub xa-apply-qdisc xa-qdisc-sync.path 2>/dev/null || true
     relay_panel_443 release-panel-443 || return 1
     if [[ -f "$dir/guard-installed" && ( -e "$GUARD_SELF" || -d /var/lib/3x-ui-auto/guard ) ]]; then
