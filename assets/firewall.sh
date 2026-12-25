@@ -168,8 +168,12 @@ sync_relay_peers() {
         rm -f -- "$RELAY_PEERS"
         changed=1
     fi
-    if (( changed )) && systemctl is-active --quiet 3x-ui-guard.service; then
-        systemctl restart 3x-ui-guard.service
+    # A fresh guard install loads nftables directly and enables the oneshot
+    # for boot. Until the first boot it can be enabled but still inactive.
+    if systemctl is-active --quiet 3x-ui-guard.service; then
+        if (( changed )); then systemctl restart 3x-ui-guard.service; fi
+    elif systemctl is-enabled --quiet 3x-ui-guard.service 2>/dev/null; then
+        systemctl start 3x-ui-guard.service
     fi
 
     [[ -d ${RELAY_JAIL%/*} ]] || return 0

@@ -6,7 +6,14 @@ t=$(mktemp -d)
 trap 'rm -rf -- "$t"' EXIT
 NFT_RELAY=$t/nft RELAY_STREAM=$t/stream RELAY_PEERS=$t/peers RELAY_JAIL=$t/jail.d/relay.local TUNNEL_KEYS=$t/keys
 mkdir -p "$NFT_RELAY" "$RELAY_STREAM" "$t/jail.d"
-systemctl() { return 1; }
+systemctl() {
+    [[ $* == *3x-ui-guard.service ]] || return 1
+    case $1 in
+        is-active) [[ -f $t/active ]] ;;
+        is-enabled) [[ -f $t/enabled ]] ;;
+        start|restart) touch "$t/active"; echo "$1" >> "$t/reloads" ;;
+    esac
+}
 fail2ban-client() { echo "$*" >> "$t/f2b"; }
 # UFW rules as "PORT TAG" lines.
 ufw() {
@@ -31,7 +38,9 @@ sync_receive_ufw
     '4444/udp xa-receive-udp-4444' '5555/udp xa-receive-hy2-5555' | sort)" ]]
 
 printf 'restrict,port-forwarding,permitlisten="20443",from="198.51.100.5" ssh-ed25519 AAAA xa-tunnel-20443\n' > "$TUNNEL_KEYS"
+touch "$t/enabled"
 sync_relay_peers
+[[ $(cat "$t/reloads") == start ]]
 [[ $(cat "$RELAY_PEERS") == "$(printf '%s\n' 198.51.100.5 203.0.113.7 203.0.113.8 203.0.113.9)" ]]
 grep -qx 'ignoreip = %(known/ignoreip)s 203.0.113.7 203.0.113.8 203.0.113.9' "$RELAY_JAIL"
 grep -qx 'ignoreip = %(known/ignoreip)s 198.51.100.5' "$RELAY_JAIL"
@@ -58,6 +67,7 @@ tunnel_keys_from_list "$t/l" > "$TUNNEL_KEYS"
 [[ $(relay_tunnel_peers | sort | tr '\n' ' ') == '198.51.100.5 198.51.100.6 198.51.100.7 ' ]]
 
 rm -f "$NFT_RELAY"/receive-*.nft "$TUNNEL_KEYS"
+[[ $(cat "$t/reloads") == start ]]
 file=$NFT_RELAY/receive-tcp-18443.nft
 receive_nft_rule tcp 18443 2001:db8::1 "$file"
 grep -Fq 'tcp dport 18443 ip6 saddr != 2001:db8::1 counter drop' "$file"
@@ -67,6 +77,10 @@ grep -Fxq '2001:db8::1' "$RELAY_PEERS"
 rm -f -- "$file"
 sync_relay_peers
 [[ ! -e $RELAY_PEERS && ! -e $RELAY_JAIL ]]
+[[ $(cat "$t/reloads") == $'start\nrestart\nrestart' ]]
+rm "$t/enabled" "$t/active"
+sync_relay_peers
+[[ ! -f $t/active ]]
 
 # Shared listeners must survive removal of either service, without taking user rules.
 ufw() {
