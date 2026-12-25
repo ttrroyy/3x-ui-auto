@@ -1337,6 +1337,7 @@ edge_http01() {
     [[ $action == [12] ]] || return 0
     ask 'Домен маршрута на 443: ' domain_ok
     name=$value
+    if panel_installed; then echo 'На этом VPS редирект уже настроен панелью.'; return 0; fi
     file=$flag-$name.conf
     if [[ $action == 2 ]]; then
         [[ -f $file ]] || { echo 'Отдельного редиректа для этого имени нет.'; return 0; }
@@ -1346,7 +1347,6 @@ edge_http01() {
         if ! compgen -G "$flag-*.conf" >/dev/null; then drop_ufw_rules xa-edge-http01; fi
         return
     fi
-    if panel_installed; then echo 'На этом VPS редирект уже настроен панелью.'; return 0; fi
     awk -v d="$name" '$1==443 && $2==d && ($5=="proxy" || $5=="ssh") {ok=1} END {exit !ok}' <<< "$routes" ||
         die 'Сначала добавьте прокид этого имени на 443.'
     if awk '$5=="https" {used=1} END {exit !used}' <<< "$routes"; then
@@ -1729,14 +1729,20 @@ esac
 
 while true; do
     "${role}_status"
+    show_http01=0
     if [[ $role == edge ]]; then
-        printf '\n1) Добавить  2) Удалить  3) Добавить домен к маршруту\n4) Настроить проверку домена без панели  0) Выход\n'
+        printf '\n1) Добавить  2) Удалить  3) Добавить домен к маршруту\n'
+        if ! panel_installed; then
+            show_http01=1
+            printf '4) Настроить проверку домена без панели  '
+        fi
+        echo '0) Выход'
     else
         printf '\n1) Добавить  2) Удалить  3) Домены подключения  0) Выход\n'
     fi
     while true; do
         read -rp '> ' value || break 2
-        [[ $value == [0123] || ( $role == edge && $value == 4 ) ]] && break
+        [[ $value == [0123] || ( $show_http01 == 1 && $value == 4 ) ]] && break
     done
     case $value in
         1|2)
