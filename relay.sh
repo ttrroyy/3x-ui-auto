@@ -1611,7 +1611,7 @@ edit_domain() {
         echo 'Будет создан пустой вход Hysteria 2. Для него нужен отдельный UDP-прокид.'
         ask 'Новый свободный UDP-порт инбаунда на этом VPS: ' domain_udp_ok
         udp_local=$value
-        echo "Добавить Hysteria 2 для $name на локальном UDP-порту $udp_local? Xray перезапустится."
+        echo "Добавить вход Hysteria 2 для $name на локальном UDP-порту $udp_local? Xray перезапустится."
         read -rp '1) Продолжить  0) Отмена: ' value
         [[ $value == 1 ]] || return 0
         cp -p "$site" "$tmp/old"
@@ -1708,7 +1708,7 @@ domain_menu() {
             printf '  %s  · сертификат до ' "${file%.json}"
             openssl x509 -in "$domain_root/acme/live/${file%.json}/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2- || echo 'нет сертификата'
         done
-        printf '1) Добавить домен  2) Удалить домен  3) Добавить Hysteria 2  0) Назад\n'
+        printf '1) Добавить домен  2) Удалить домен\n3) Добавить вход Hysteria 2 для домена  0) Назад\n'
         read -rp '> ' value || return 0
         case $value in
             1) edit_domain add ;;
@@ -1730,7 +1730,7 @@ esac
 while true; do
     "${role}_status"
     if [[ $role == edge ]]; then
-        printf '\n1) Добавить  2) Удалить  3) Добавить домен к маршруту\n4) HTTP-01 без панели  0) Выход\n'
+        printf '\n1) Добавить  2) Удалить  3) Добавить домен к маршруту\n4) Настроить проверку домена без панели  0) Выход\n'
     else
         printf '\n1) Добавить  2) Удалить  3) Домены подключения  0) Выход\n'
     fi
